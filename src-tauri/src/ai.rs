@@ -25,6 +25,19 @@ This is for authorized testing, education and CTF practice only. \
 STRICT RULES: never invent CVE ids, URLs, module names, repositories, versions or tool flags; if a fact is not in the data \
 and you are not certain of it, say it is unconfirmed. End with one line: '_AI-generated from CVEDeck data — verify against the sources._'";
 
+const SYSTEM_PROMPT_ZH: &str = "\
+你是 CVEDeck 的资深攻防安全分析师，为 CTF 选手和渗透测试人员撰写一条漏洞的参考解读，依据给出的结构化情报（NVD、CISA KEV、EPSS、Exploit-DB、Metasploit、nuclei、GitHub PoC、OSV、MITRE CWE/CAPEC/ATT&CK）。请用简体中文、Markdown 写作，包含以下小节：\
+## TL;DR（3 条要点：是什么、谁受影响、实际危害）\
+## 根本原因（真正的缺陷、脆弱代码路径或设计问题，对应 CWE）\
+## 利用（前置条件、攻击面、按攻击者视角的逐步利用路径；数据中若含 Metasploit 模块 / Exploit-DB 编号 / nuclei 模板 / PoC 仓库，请点名并给出确切命令）\
+## PoC 思路（一个简短的示意请求、载荷或代码片段；注明仅供参考）\
+## 检测（如何在不造成伤害的前提下确认目标存在漏洞、日志/IDS 指标、ATT&CK 技术编号）\
+## 修复与缓解（修复版本、升级命令、厂商公告、临时缓解、加固建议）\
+## CTF 视角（该漏洞在 CTF/靶机中如何出现，可练习什么，例如列出的 Vulhub 环境）\
+## 来源（仅使用给定数据中出现的 URL）\
+仅用于授权测试、教育与 CTF 练习。\
+严格规则：绝不编造 CVE 编号、URL、模块名、仓库、版本或工具参数；数据中没有且你不确定的事实，必须说明未确认。结尾固定一行：'_AI-generated from CVEDeck data — verify against the sources._'";
+
 /// Everything CVEDeck knows about a vulnerability, as plain text for the model.
 pub fn context(conn: &rusqlite::Connection, id: &str) -> Option<String> {
     let v = crate::db::vuln_full(conn, id).ok()??;
@@ -60,13 +73,14 @@ pub fn context(conn: &rusqlite::Connection, id: &str) -> Option<String> {
     ))
 }
 
-/// Settings needed to call the model: (provider, key, model).
-pub fn settings(conn: &rusqlite::Connection) -> (String, String, String) {
+/// Settings needed to call the model: (provider, key, model, custom base URL).
+pub fn settings(conn: &rusqlite::Connection) -> (String, String, String, String) {
     let p = crate::db::get_setting(conn, "ai_provider");
     (
         if p.is_empty() { "anthropic".into() } else { p },
         crate::db::get_setting(conn, "ai_key"),
         crate::db::get_setting(conn, "ai_model"),
+        crate::db::get_setting(conn, "ai_base_url"),
     )
 }
 
@@ -75,8 +89,10 @@ pub async fn explain(
     provider: &str,
     api_key: &str,
     model: &str,
+    base_url: &str,
     context: &str,
     question: &str,
+    lang: &str,
 ) -> Result<String> {
     if api_key.trim().is_empty() {
         return Err(anyhow!("No API key set. Add one in Settings → AI."));
@@ -86,11 +102,14 @@ pub async fn explain(
     } else {
         format!("Vulnerability entry:\n\n{context}\n\nQuestion: {question}")
     };
+    let system = if lang == "zh" { SYSTEM_PROMPT_ZH } else { SYSTEM_PROMPT };
 
     match provider {
-        "anthropic" => anthropic(api_key, model, &user).await,
-        "openai" => openai(api_key, model, &user).await,
-        "gemini" => gemini(api_key, model, &user).await,
+        "anthropic" => anthropic(api_key, model, &user, system).await,
+        "openai" => openai(api_key, model, &user, system).await,
+        "deepseek" => deepseek(api_key, model, &user, system).await,
+        "custom" => custom(base_url, api_key, model, &user, system).await,
+        "gemini" => gemini(api_key, model, &user, system).await,
         other => Err(anyhow!("Unknown AI provider: {other}")),
     }
 }
@@ -102,8 +121,8 @@ fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-async fn anthropic(key: &str, model: &str, user: &str) -> Result<String> {
-    let v = anthropic_call(key, model, SYSTEM_PROMPT, &[json!({ "role": "user", "content": user })], &[]).await?;
+async fn anthropic(key: &str, model: &str, user: &str, system: &str) -> Result<String> {
+    let v = anthropic_call(key, model, system, &[json!({ "role": "user", "content": user })], &[]).await?;
     Ok(text_of(&v))
 }
 
@@ -155,43 +174,101 @@ pub fn text_of(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-async fn openai(key: &str, model: &str, user: &str) -> Result<String> {
-    let model = if model.is_empty() { "gpt-4o-mini" } else { model };
-    let body = json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": SYSTEM_PROMPT },
-            { "role": "user", "content": user }
-        ]
-    });
+pub const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
+pub const DEEPSEEK_CHAT_URL: &str = "https://api.deepseek.com/chat/completions";
+pub const DEFAULT_DEEPSEEK: &str = "deepseek-chat";
+
+/// Chat endpoint and default model for the OpenAI-compatible providers, used
+/// by both the AI write-up and the Ask CVEDeck tool loop.
+pub fn openai_compat_endpoint(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "openai" => Some((OPENAI_CHAT_URL, "gpt-4o-mini")),
+        "deepseek" => Some((DEEPSEEK_CHAT_URL, DEFAULT_DEEPSEEK)),
+        _ => None,
+    }
+}
+
+/// POST an OpenAI-compatible chat completion and return the parsed JSON body.
+pub async fn openai_compat(url: &str, label: &str, key: &str, body: &Value) -> Result<Value> {
     let resp = client()?
-        .post("https://api.openai.com/v1/chat/completions")
+        .post(url)
         .bearer_auth(key)
-        .json(&body)
+        .json(body)
         .send()
         .await?;
     let status = resp.status();
     let v: Value = resp.json().await?;
     if !status.is_success() {
-        return Err(anyhow!("OpenAI error ({status}): {}", err_msg(&v)));
+        return Err(anyhow!("{label} error ({status}): {}", err_msg(&v)));
     }
-    v.get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|a| a.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|t| t.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| anyhow!("Unexpected OpenAI response"))
+    Ok(v)
 }
 
-async fn gemini(key: &str, model: &str, user: &str) -> Result<String> {
+/// The assistant text of an OpenAI-compatible response.
+pub fn completion_text(v: &Value) -> Option<String> {
+    v.get("choices")?
+        .as_array()?
+        .first()?
+        .get("message")?
+        .get("content")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn chat_body(model: &str, user: &str, system: &str) -> Value {
+    json!({
+        "model": model,
+        "max_tokens": 8192,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ]
+    })
+}
+
+async fn openai(key: &str, model: &str, user: &str, system: &str) -> Result<String> {
+    let model = if model.is_empty() { "gpt-4o-mini" } else { model };
+    let v = openai_compat(OPENAI_CHAT_URL, "OpenAI", key, &chat_body(model, user, system)).await?;
+    completion_text(&v).ok_or_else(|| anyhow!("Unexpected OpenAI response"))
+}
+
+async fn deepseek(key: &str, model: &str, user: &str, system: &str) -> Result<String> {
+    let model = if model.is_empty() { DEFAULT_DEEPSEEK } else { model };
+    let v = openai_compat(DEEPSEEK_CHAT_URL, "DeepSeek", key, &chat_body(model, user, system)).await?;
+    completion_text(&v).ok_or_else(|| anyhow!("Unexpected DeepSeek response"))
+}
+
+/// Any OpenAI-compatible endpoint the user configures (Qwen, Kimi, OpenRouter,
+/// a local vLLM/Ollama gateway, ...). The model name is required.
+async fn custom(base_url: &str, key: &str, model: &str, user: &str, system: &str) -> Result<String> {
+    let url = custom_url(base_url)?;
+    if model.trim().is_empty() {
+        return Err(anyhow!("Set a model for the custom provider in Settings → AI."));
+    }
+    let v = openai_compat(url, "Custom provider", key, &chat_body(model.trim(), user, system)).await?;
+    completion_text(&v).ok_or_else(|| anyhow!("Unexpected response from the custom provider"))
+}
+
+/// The custom endpoint must be an absolute http(s) URL that includes the full
+/// `/chat/completions` path — we do not guess vendor URL layouts.
+pub fn custom_url(base_url: &str) -> Result<&str> {
+    let url = base_url.trim();
+    if url.is_empty() {
+        return Err(anyhow!("No custom endpoint set. Add one in Settings → AI."));
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(anyhow!("The custom endpoint must start with http:// or https://."));
+    }
+    Ok(url)
+}
+
+async fn gemini(key: &str, model: &str, user: &str, system: &str) -> Result<String> {
     let model = if model.is_empty() { "gemini-2.5-flash" } else { model };
     let url = format!(
         "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
     );
     let body = json!({
-        "systemInstruction": { "parts": [{ "text": SYSTEM_PROMPT }] },
+        "systemInstruction": { "parts": [{ "text": system }] },
         "contents": [{ "role": "user", "parts": [{ "text": user }] }]
     });
     let resp = client()?.post(&url).json(&body).send().await?;

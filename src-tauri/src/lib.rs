@@ -61,7 +61,7 @@ fn persisted<T: Serialize + serde::de::DeserializeOwned>(conn: &Connection, key:
     Ok(v)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn categories(state: State<'_, AppState>) -> Res<Vec<CategoryView>> {
     let conn = state.db.lock().map_err(err)?;
     let counts: std::collections::HashMap<String, (i64, i64)> = persisted(&conn, "category_counts", || db::category_counts(&conn))
@@ -120,7 +120,7 @@ const HOME_CATEGORIES: &[&str] = &[
     "lang-javascript", "lang-java", "lang-go", "lang-rust", "lang-php", "lang-c",
 ];
 
-#[tauri::command]
+#[tauri::command(async)]
 fn home(state: State<'_, AppState>) -> Res<Value> {
     let cached = state.home_cache.lock().map_err(err)?.clone();
     let conn = state.db.lock().map_err(err)?;
@@ -181,41 +181,68 @@ fn home_compute(conn: &Connection) -> anyhow::Result<Value> {
             c.tagline,
             "category",
             json!({"category": slug, "sort": "heat"}),
-            "JOIN vuln_cats vc ON vc.vuln_id = v.id WHERE vc.slug = ?1 AND v.published >= date('now','-3 year')
+            "WHERE EXISTS (SELECT 1 FROM vuln_cats vc WHERE vc.slug = ?1 AND vc.vuln_id = v.id)
+             AND v.published >= date('now','-3 year')
              ORDER BY v.heat DESC LIMIT ?2",
             &[slug, &lim],
         ));
     }
-    let stats = db::stats(&conn)?;
+    let stats = persisted(conn, "stats", || db::stats(conn))?;
     Ok(json!({ "ticker": ticker, "shelves": shelves, "stats": stats }))
 }
 
-#[tauri::command]
+/// Recompute the expensive, sync-stable aggregates in the background and store
+/// them under the new `last_sync` stamp, so the first window after a sync
+/// renders from cache instead of paying for it on the UI thread.
+pub(crate) fn precompute_caches(conn: &Connection) {
+    let _ = persisted(conn, "stats", || db::stats(conn));
+    let _ = persisted(conn, "category_counts", || db::category_counts(conn));
+    let _ = persisted(conn, "home", || home_compute(conn));
+}
+
+#[tauri::command(async)]
 fn list(state: State<'_, AppState>, filters: Filters, offset: i64, limit: i64) -> Res<Value> {
     let conn = state.db.lock().map_err(err)?;
     let (rows, total) = db::list(&conn, &filters, offset, limit.clamp(1, 500)).map_err(err)?;
     Ok(json!({ "rows": rows, "total": total }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn category(state: State<'_, AppState>, slug: String) -> Res<Value> {
     let conn = state.db.lock().map_err(err)?;
     let Some(c) = taxonomy::categories().iter().find(|c| c.slug == slug) else {
         return Err(format!("Unknown category {slug}"));
     };
-    let one = |sql: &str| -> i64 { conn.query_row(sql, [&slug], |r| r.get(0)).unwrap_or(0) };
-    let base = "FROM vuln_cats vc JOIN vulns v ON v.id = vc.vuln_id WHERE vc.slug = ?1";
-    let stats = json!({
-        "total": one(&format!("SELECT COUNT(*) {base}")),
-        "kev": one(&format!("SELECT COUNT(*) {base} AND v.kev = 1")),
-        "exploits": one(&format!("SELECT COUNT(*) {base} AND v.n_edb + v.n_msf + v.n_nuclei + v.n_poc > 0")),
-        "critical": one(&format!("SELECT COUNT(*) {base} AND v.severity = 'CRITICAL'")),
-        "msf": one(&format!("SELECT COUNT(*) {base} AND v.n_msf > 0")),
-        "this_year": one(&format!("SELECT COUNT(*) {base} AND v.published >= strftime('%Y-01-01','now')")),
-    });
+    // One pass over the category's rows for all six counters; six separate
+    // COUNT queries each scanned the whole category (178k rows for "web").
+    let stats = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(v.kev = 1), 0),
+                    COALESCE(SUM(v.n_edb + v.n_msf + v.n_nuclei + v.n_poc > 0), 0),
+                    COALESCE(SUM(v.severity = 'CRITICAL'), 0),
+                    COALESCE(SUM(v.n_msf > 0), 0),
+                    COALESCE(SUM(v.published >= strftime('%Y-01-01','now')), 0)
+             FROM vuln_cats vc JOIN vulns v ON v.id = vc.vuln_id WHERE vc.slug = ?1",
+            [&slug],
+            |r| {
+                Ok(json!({
+                    "total": r.get::<_, i64>(0)?,
+                    "kev": r.get::<_, i64>(1)?,
+                    "exploits": r.get::<_, i64>(2)?,
+                    "critical": r.get::<_, i64>(3)?,
+                    "msf": r.get::<_, i64>(4)?,
+                    "this_year": r.get::<_, i64>(5)?,
+                }))
+            },
+        )
+        .unwrap_or_else(|_| json!({ "total": 0, "kev": 0, "exploits": 0, "critical": 0, "msf": 0, "this_year": 0 }));
     let mut st = conn
         .prepare(&format!(
-            "SELECT v.vendor, v.product, COUNT(*) n {base} AND v.product <> '' GROUP BY v.vendor, v.product ORDER BY n DESC LIMIT 12"
+            "SELECT v.vendor, v.product, COUNT(*) n
+             FROM vuln_cats vc JOIN vulns v ON v.id = vc.vuln_id
+             WHERE vc.slug = ?1 AND v.product <> ''
+             GROUP BY v.vendor, v.product ORDER BY n DESC LIMIT 12"
         ))
         .map_err(err)?;
     let products: Vec<Value> = st
@@ -227,7 +254,8 @@ fn category(state: State<'_, AppState>, slug: String) -> Res<Value> {
         .collect();
     let featured = db::cards(
         &conn,
-        "JOIN vuln_cats vc ON vc.vuln_id = v.id WHERE vc.slug = ?1 ORDER BY v.heat DESC LIMIT 12",
+        "WHERE EXISTS (SELECT 1 FROM vuln_cats vc WHERE vc.slug = ?1 AND vc.vuln_id = v.id)
+         ORDER BY v.heat DESC LIMIT 12",
         &[&slug],
     )
     .map_err(err)?;
@@ -235,7 +263,7 @@ fn category(state: State<'_, AppState>, slug: String) -> Res<Value> {
     Ok(json!({ "category": c, "stats": stats, "products": products, "featured": featured, "primer": primer }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search(state: State<'_, AppState>, query: String, filters: Filters, limit: i64) -> Res<Vec<Card>> {
     let conn = state.db.lock().map_err(err)?;
     db::search(&conn, &query, &filters, limit.clamp(1, 500)).map_err(err)
@@ -245,7 +273,7 @@ fn search(state: State<'_, AppState>, query: String, filters: Filters, limit: i6
 // Products & versions
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn products(state: State<'_, AppState>, query: String, limit: i64) -> Res<Vec<Value>> {
     let conn = state.db.lock().map_err(err)?;
     let q = query.trim().to_lowercase().replace(' ', "_");
@@ -267,7 +295,7 @@ fn products(state: State<'_, AppState>, query: String, limit: i64) -> Res<Vec<Va
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn product(state: State<'_, AppState>, vendor: String, product: String) -> Res<Value> {
     let conn = state.db.lock().map_err(err)?;
     let idx = versions::load(&conn, &vendor, &product).map_err(err)?;
@@ -292,7 +320,7 @@ fn product(state: State<'_, AppState>, vendor: String, product: String) -> Res<V
     Ok(json!({ "vendor": vendor, "product": product, "summary": summary, "branches": branches, "hot": hot, "versions": table.len() }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn product_version(state: State<'_, AppState>, vendor: String, product: String, version: String, filters: Filters) -> Res<Vec<Card>> {
     let conn = state.db.lock().map_err(err)?;
     let idx = versions::load(&conn, &vendor, &product).map_err(err)?;
@@ -319,7 +347,7 @@ fn product_version(state: State<'_, AppState>, vendor: String, product: String, 
 // Vulnerability page
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
+#[tauri::command(async)]
 fn vuln(state: State<'_, AppState>, id: String) -> Res<Value> {
     let conn = state.db.lock().map_err(err)?;
     let Some(full) = db::vuln_full(&conn, &id).map_err(err)? else {
@@ -488,19 +516,19 @@ async fn source_code(state: State<'_, AppState>, url: String) -> Res<String> {
     Ok(text)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_note(state: State<'_, AppState>, id: String, body: String) -> Res<()> {
     let conn = state.db.lock().map_err(err)?;
     db::save_note(&conn, &id, &body).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn toggle_saved(state: State<'_, AppState>, id: String) -> Res<bool> {
     let conn = state.db.lock().map_err(err)?;
     db::toggle_saved(&conn, &id).map_err(err)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn library(state: State<'_, AppState>) -> Res<Value> {
     let conn = state.db.lock().map_err(err)?;
     let saved = db::cards(&conn, "JOIN saved s ON s.vuln_id = v.id ORDER BY s.added DESC LIMIT 1000", &[]).map_err(err)?;
@@ -509,10 +537,10 @@ fn library(state: State<'_, AppState>) -> Res<Value> {
     Ok(json!({ "saved": saved, "history": history, "notes": notes }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stats(state: State<'_, AppState>) -> Res<db::Stats> {
     let conn = state.db.lock().map_err(err)?;
-    db::stats(&conn).map_err(err)
+    persisted(&conn, "stats", || db::stats(&conn)).map_err(err)
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +577,11 @@ fn start_sync(app: &tauri::AppHandle, full: bool) -> Res<()> {
                 let _ = app2.emit("sync", s);
             };
             if let Err(e) = sync::run(&db_path, &cache, opts, &shared, &cancel, &emit) {
+                // A run that died early (no network, killed feed) must not look like an
+                // attempt, otherwise the stale check would skip retrying for `auto_sync_hours`.
+                if let Ok(c) = crate::db::open(&db_path) {
+                    let _ = c.execute("DELETE FROM settings WHERE key = 'last_sync_start'", []);
+                }
                 let mut s = shared.lock().unwrap();
                 s.running = false;
                 s.errors.push(e.to_string());
@@ -589,7 +622,9 @@ fn sync_status(state: State<'_, AppState>) -> Res<sync::Status> {
 struct SettingsView {
     ai_provider: String,
     ai_model: String,
+    ai_base_url: String,
     ai_key_set: bool,
+    ui_lang: String,
     github_token_set: bool,
     vt_key_set: bool,
     cvedetails_key_set: bool,
@@ -601,7 +636,7 @@ struct SettingsView {
     data_dir: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
     let conn = state.db.lock().map_err(err)?;
     let opts = sync::options_from_settings(&conn, false);
@@ -611,7 +646,9 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
             if p.is_empty() { "anthropic".into() } else { p }
         },
         ai_model: db::get_setting(&conn, "ai_model"),
+        ai_base_url: db::get_setting(&conn, "ai_base_url"),
         ai_key_set: !db::get_setting(&conn, "ai_key").is_empty(),
+        ui_lang: db::get_setting(&conn, "ui_lang"),
         github_token_set: !db::get_setting(&conn, "github_token").is_empty(),
         vt_key_set: !db::get_setting(&conn, "vt_key").is_empty(),
         cvedetails_key_set: !db::get_setting(&conn, "cvedetails_key").is_empty(),
@@ -626,7 +663,7 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
 
 #[tauri::command]
 fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Res<()> {
-    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_key", "github_token", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count", "vt_key", "cvedetails_key"];
+    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_base_url", "ai_key", "ui_lang", "github_token", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count", "vt_key", "cvedetails_key"];
     if !KEYS.contains(&key.as_str()) {
         return Err(format!("Unknown setting {key}"));
     }
@@ -636,14 +673,14 @@ fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Res<()
 
 #[tauri::command]
 async fn ai_explain(state: State<'_, AppState>, id: String, question: String) -> Res<String> {
-    let ((provider, key, model), context) = {
+    let ((provider, key, model, base_url), lang, context) = {
         let conn = state.db.lock().map_err(err)?;
         let Some(ctx) = ai::context(&conn, &id) else {
             return Err("Unknown vulnerability".into());
         };
-        (ai::settings(&conn), ctx)
+        (ai::settings(&conn), db::get_setting(&conn, "ui_lang"), ctx)
     };
-    let text = ai::explain(&provider, &key, &model, &context, &question).await.map_err(err)?;
+    let text = ai::explain(&provider, &key, &model, &base_url, &context, &question, &lang).await.map_err(err)?;
     if question.trim().is_empty() {
         let conn = state.db.lock().map_err(err)?;
         let _ = db::enrich_put(&conn, &id, "ai", &json!({ "text": text, "model": model, "provider": provider, "at": db::now() }));
@@ -668,7 +705,7 @@ fn startup_route() -> Option<String> {
 }
 
 /// Cached AI write-up (auto-generated after syncs or on demand).
-#[tauri::command]
+#[tauri::command(async)]
 fn ai_cached(state: State<'_, AppState>, id: String) -> Res<Value> {
     let conn = state.db.lock().map_err(err)?;
     Ok(db::enrich_get(&conn, &id, "ai", i64::MAX / 2).unwrap_or(Value::Null))
@@ -787,7 +824,7 @@ pub fn run() {
     if args.iter().any(|a| a == "--reindex") {
         let c = db::open(&data_dir().join("cvedeck.db")).expect("open db");
         let p = |s: &str, d: &str, f: f64| eprintln!("{s} {d} {:.0}%", f * 100.0);
-        sync::finalize(&c, &p).expect("reindex");
+        sync::reindex(&c, &p).expect("reindex");
         return;
     }
 
@@ -797,8 +834,14 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let db_path = dir.join("cvedeck.db");
             let conn = db::open(&db_path)?;
-            let last_sync = db::get_setting(&conn, "last_sync");
             let hours: i64 = db::get_setting(&conn, "auto_sync_hours").parse().unwrap_or(12);
+            // A sync records `last_sync_start` before it begins, so an interrupted
+            // run still counts: the app will not restart a full reindex at every
+            // launch just because the previous attempt was killed half-way.
+            let last = ["last_sync", "last_sync_start"]
+                .iter()
+                .filter_map(|k| chrono::DateTime::parse_from_rfc3339(&db::get_setting(&conn, k)).ok())
+                .max();
             app.manage(AppState {
                 db: Mutex::new(conn),
                 db_path,
@@ -808,9 +851,13 @@ pub fn run() {
                 home_cache: Mutex::new(None),
             });
             // Background auto-sync: first run, or when the data is stale.
-            let stale = chrono::DateTime::parse_from_rfc3339(&last_sync)
+            let stale = last
                 .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() >= hours)
                 .unwrap_or(true);
+            eprintln!(
+                "cvedeck: auto_sync_hours={hours} last={:?} stale={stale}",
+                last.map(|t| t.to_string())
+            );
             if hours > 0 && stale {
                 let h = app.handle().clone();
                 std::thread::spawn(move || {

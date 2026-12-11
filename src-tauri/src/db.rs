@@ -20,7 +20,7 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;
-         PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;",
+         PRAGMA cache_size=-262144; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY;",
     )?;
     init(&conn)?;
     Ok(conn)
@@ -249,6 +249,105 @@ pub fn init(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
+    // Tiny partial indexes for the Home shelves: each contains only the rows
+    // that satisfy the predicate, so "latest PoC / Metasploit / nuclei /
+    // ransomware" stops after ~24 entries instead of filtering the full
+    // published/kev indexes. Created once; partial index maintenance is O(changed
+    // rows) and stays proportional during incremental syncs.
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS ix_v_poc_pub   ON vulns(published DESC) WHERE n_poc > 0;
+         CREATE INDEX IF NOT EXISTS ix_v_msf_pub   ON vulns(published DESC) WHERE n_msf > 0;
+         CREATE INDEX IF NOT EXISTS ix_v_nuclei_pub ON vulns(published DESC) WHERE n_nuclei > 0;
+         CREATE INDEX IF NOT EXISTS ix_v_ransom_kev ON vulns(kev_added DESC) WHERE kev_ransomware = 'Known';",
+    )?;
+    // Incremental indexing bookkeeping: side tables collect the rows whose
+    // inputs changed, and triggers keep the FTS5 index in sync row by row, so a
+    // sync no longer rebuilds 400k documents from scratch.
+    //
+    // NOTE: statements inside a trigger inherit the conflict policy of the
+    // statement that fired them. An `INSERT ... ON CONFLICT DO UPDATE` (the
+    // upsert path used by every feed) aborts a trigger's `INSERT OR IGNORE`,
+    // which is why the markers use `WHERE NOT EXISTS` instead.
+    if get_setting(conn, "index:triggers_v") != "3" {
+        conn.execute_batch(
+            "
+        DROP TRIGGER IF EXISTS vulns_dirty_ai;
+        DROP TRIGGER IF EXISTS vulns_dirty_au;
+        DROP TRIGGER IF EXISTS vulns_signal_au;
+        DROP TRIGGER IF EXISTS exploits_dirty_ai;
+        DROP TRIGGER IF EXISTS packages_dirty_ai;
+        DROP TRIGGER IF EXISTS vulns_fts_ai;
+        DROP TRIGGER IF EXISTS vulns_fts_ad;
+        DROP TRIGGER IF EXISTS vulns_fts_au;
+
+        CREATE TABLE IF NOT EXISTS vuln_dirty (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS vuln_signal (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS vuln_counts (id TEXT PRIMARY KEY);
+
+        CREATE TRIGGER vulns_dirty_ai AFTER INSERT ON vulns BEGIN
+            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
+            INSERT INTO vuln_counts(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = new.id);
+        END;
+        CREATE TRIGGER vulns_dirty_au AFTER UPDATE OF
+            description, modified, cwes, cpes, vendor, product, aliases, alt_title, kev, kev_name
+        ON vulns BEGIN
+            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
+        END;
+        CREATE TRIGGER vulns_signal_au AFTER UPDATE OF
+            epss, epss_pct, cvss, kev, kev_ransomware, published
+        ON vulns BEGIN
+            INSERT INTO vuln_signal(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_signal WHERE id = new.id);
+        END;
+        CREATE TRIGGER exploits_dirty_ai AFTER INSERT ON exploits BEGIN
+            INSERT INTO vuln_dirty(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.vuln_id);
+            INSERT INTO vuln_counts(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = new.vuln_id);
+        END;
+        CREATE TRIGGER packages_dirty_ai AFTER INSERT ON packages BEGIN
+            INSERT INTO vuln_dirty(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.vuln_id);
+            INSERT INTO vuln_counts(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = new.vuln_id);
+        END;
+
+        CREATE TRIGGER vulns_fts_ai AFTER INSERT ON vulns BEGIN
+            INSERT INTO vulns_fts(rowid, id, title, description, vendor, product, cwes, cats, aliases)
+            VALUES (new.rowid, new.id, new.title, new.description, new.vendor, new.product, new.cwes, new.cats, new.aliases);
+        END;
+        CREATE TRIGGER vulns_fts_ad AFTER DELETE ON vulns BEGIN
+            INSERT INTO vulns_fts(vulns_fts, rowid, id, title, description, vendor, product, cwes, cats, aliases)
+            VALUES ('delete', old.rowid, old.id, old.title, old.description, old.vendor, old.product, old.cwes, old.cats, old.aliases);
+        END;
+        CREATE TRIGGER vulns_fts_au AFTER UPDATE OF id, title, description, vendor, product, cwes, cats, aliases ON vulns BEGIN
+            INSERT INTO vulns_fts(vulns_fts, rowid, id, title, description, vendor, product, cwes, cats, aliases)
+            VALUES ('delete', old.rowid, old.id, old.title, old.description, old.vendor, old.product, old.cwes, old.cats, old.aliases);
+            INSERT INTO vulns_fts(rowid, id, title, description, vendor, product, cwes, cats, aliases)
+            VALUES (new.rowid, new.id, new.title, new.description, new.vendor, new.product, new.cwes, new.cats, new.aliases);
+        END;
+        ",
+        )?;
+        let _ = set_setting(conn, "index:triggers_v", "3");
+    }
+    // One-time bookkeeping for databases indexed by an older build.
+    if get_setting(conn, "index:seeded") != "1" {
+        let _ = conn.execute("INSERT OR IGNORE INTO vuln_dirty(id) SELECT id FROM vulns WHERE cats = ''", []);
+        let _ = set_setting(conn, "index:seeded", "1");
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM vulns", [], |r| r.get(0)).unwrap_or(0);
+        if n > 1000 {
+            // Products and ANALYZE statistics are already current; do not redo
+            // them on the first run of this build.
+            if get_setting(conn, "index:cpe_sig").is_empty() {
+                let sig: String = conn
+                    .query_row(
+                        "SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) FROM cpe_match",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_default();
+                let _ = set_setting(conn, "index:cpe_sig", &sig);
+            }
+            if get_setting(conn, "index:last_analyze").is_empty() {
+                let _ = set_setting(conn, "index:last_analyze", &now());
+            }
+        }
+    }
     // v3 columns added to existing tables
     let _ = conn.execute("ALTER TABLE capec ADD COLUMN attack TEXT NOT NULL DEFAULT ''", []);
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
@@ -536,11 +635,16 @@ pub fn filter_sql(
     extra: &[String],
 ) -> String {
     let mut w: Vec<String> = extra.to_vec();
-    let mut join = String::new();
     if let Some(c) = f.category.as_ref().filter(|c| !c.is_empty()) {
-        join = "JOIN vuln_cats vc ON vc.vuln_id = v.id".into();
+        // EXISTS instead of JOIN: the planner can walk `ix_v_heat` and probe
+        // the category membership by primary key, stopping at the LIMIT. A
+        // JOIN had to materialise + sort the whole category (178k rows for
+        // "web") before returning the hottest 24.
         args.push(Box::new(c.clone()));
-        w.push(format!("vc.slug = ?{}", args.len()));
+        w.push(format!(
+            "EXISTS (SELECT 1 FROM vuln_cats vc WHERE vc.slug = ?{} AND vc.vuln_id = v.id)",
+            args.len()
+        ));
     }
     let sev: Vec<String> = f
         .severity
@@ -578,9 +682,9 @@ pub fn filter_sql(
         w.push(format!("v.epss >= ?{}", args.len()));
     }
     if w.is_empty() {
-        join
+        String::new()
     } else {
-        format!("{join} WHERE {}", w.join(" AND "))
+        format!("WHERE {}", w.join(" AND "))
     }
 }
 
@@ -967,7 +1071,7 @@ pub fn enrich_put(conn: &Connection, id: &str, source: &str, body: &Value) -> Re
     Ok(())
 }
 
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Stats {
     pub total: i64,
     pub kev: i64,
@@ -989,24 +1093,49 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
     let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let page_count = one("PRAGMA page_count");
     let page_size = one("PRAGMA page_size");
+    // One pass over `vulns` instead of eight separate COUNT(*) scans.
+    let (total, kev, with_exploit, msf, nuclei, poc, edb, critical, newest): (i64, i64, i64, i64, i64, i64, i64, i64, String) = conn
+        .query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(kev = 1), 0),
+                    COALESCE(SUM(n_edb + n_msf + n_nuclei + n_poc > 0), 0),
+                    COALESCE(SUM(n_msf > 0), 0),
+                    COALESCE(SUM(n_nuclei > 0), 0),
+                    COALESCE(SUM(n_poc > 0), 0),
+                    COALESCE(SUM(n_edb > 0), 0),
+                    COALESCE(SUM(severity = 'CRITICAL'), 0),
+                    COALESCE(MAX(published), '')
+             FROM vulns",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .unwrap_or_default();
     Ok(Stats {
-        total: one("SELECT COUNT(*) FROM vulns"),
-        kev: one("SELECT COUNT(*) FROM vulns WHERE kev = 1"),
-        with_exploit: one("SELECT COUNT(*) FROM vulns WHERE n_edb + n_msf + n_nuclei + n_poc > 0"),
-        msf: one("SELECT COUNT(*) FROM vulns WHERE n_msf > 0"),
-        nuclei: one("SELECT COUNT(*) FROM vulns WHERE n_nuclei > 0"),
-        poc: one("SELECT COUNT(*) FROM vulns WHERE n_poc > 0"),
-        edb: one("SELECT COUNT(*) FROM vulns WHERE n_edb > 0"),
-        critical: one("SELECT COUNT(*) FROM vulns WHERE severity = 'CRITICAL'"),
+        total,
+        kev,
+        with_exploit,
+        msf,
+        nuclei,
+        poc,
+        edb,
+        critical,
         packages: one("SELECT COUNT(*) FROM packages"),
         cwe: one("SELECT COUNT(*) FROM cwe"),
         capec: one("SELECT COUNT(*) FROM capec"),
         last_sync: get_setting(conn, "last_sync"),
-        newest: conn
-            .query_row("SELECT MAX(published) FROM vulns", [], |r| r.get::<_, Option<String>>(0))
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
+        newest,
         db_bytes: page_count * page_size,
     })
 }

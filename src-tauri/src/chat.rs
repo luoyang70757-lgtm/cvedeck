@@ -1,8 +1,9 @@
-//! "Ask CVEDeck": a chat assistant (Claude) that answers from the local
-//! library through tools, instead of from memory.
+//! "Ask CVEDeck": a chat assistant that answers from the local library through
+//! tools, instead of from memory. Anthropic uses the Messages API tool loop;
+//! OpenAI and DeepSeek use the OpenAI-compatible function-calling loop.
 //!
 //! The frontend sends the visible conversation (user/assistant text turns).
-//! For the new turn we run a manual tool loop: Claude calls the tools below,
+//! For the new turn we run a manual tool loop: the model calls the tools below,
 //! we execute them against SQLite and send the results back, until it answers.
 //! Each tool call is reported to the UI as a "chat-step" event.
 
@@ -21,6 +22,8 @@ For exploitation questions, explain the technique, point to the public exploit /
 recorded in the library, and give the exact commands to use them. This assistant serves education, CTF practice and authorized testing. \
 Be direct and practical; use Markdown with short sections, code blocks for commands. Never invent ids, URLs, versions or modules: \
 if the library does not have it, say so.";
+
+const SYSTEM_ZH: &str = "你是 CVEDeck 内置的助手，面向 CTF 选手与渗透测试人员；CVEDeck 是一个离线漏洞库，包含完整 NVD 历史，以及 CISA KEV、EPSS、Exploit-DB、Metasploit、nuclei、GitHub PoC、OSV 公告、MITRE CWE/CAPEC/ATT&CK 与 Vulhub 环境。请只依据库内数据回答：涉及具体漏洞、产品、版本、利用或分类的问题，必须先调用工具查询再回答，并引用用到的 CVE 编号。提到漏洞时直接写编号（如 CVE-2021-44228），以便应用生成链接。回答利用相关问题时，说明技术要点，指向库中记录的公开 exploit / Metasploit 模块 / nuclei 模板 / 靶场，并给出确切命令。本助手仅用于教育、CTF 与授权测试。回答应直接、实用，使用 Markdown 分小节，命令用代码块。绝不编造编号、URL、版本或模块；库里没有就直说。所有回答一律使用简体中文。";
 
 fn tools() -> Vec<Value> {
     vec![
@@ -148,27 +151,64 @@ fn run_tool(conn: &Connection, name: &str, input: &Value) -> Result<Value> {
     }
 }
 
+/// OpenAI-style function definitions mirroring `tools()`.
+fn openai_tools() -> Vec<Value> {
+    tools()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t["name"].clone(),
+                    "description": t["description"].clone(),
+                    "parameters": t["input_schema"].clone(),
+                }
+            })
+        })
+        .collect()
+}
+
 /// Run one assistant turn. `history` is [{role, content: string}, ...] ending with the user message.
 pub async fn turn(db: &Mutex<Connection>, history: Vec<Value>, step: impl Fn(&str, &Value)) -> Result<String> {
-    let (key, model) = {
+    let (provider, key, model, base_url, lang) = {
         let conn = db.lock().map_err(|_| anyhow!("database busy"))?;
-        let (provider, key, model) = ai::settings(&conn);
-        if provider != "anthropic" || key.is_empty() {
-            return Err(anyhow!("The assistant uses Claude: choose Anthropic and paste an API key in Settings → AI."));
-        }
-        (key, model)
+        let (p, k, m, b) = ai::settings(&conn);
+        (p, k, m, b, crate::db::get_setting(&conn, "ui_lang"))
     };
-    let tools = tools();
-    let mut messages: Vec<Value> = history
+    if key.trim().is_empty() {
+        return Err(anyhow!("No API key set. Choose a provider and paste a key in Settings → AI."));
+    }
+    let history: Vec<Value> = history
         .into_iter()
         .filter(|m| (m["role"] == "user" || m["role"] == "assistant") && m["content"].as_str().is_some_and(|c| !c.trim().is_empty()))
         .map(|m| json!({ "role": m["role"], "content": m["content"] }))
         .collect();
-    if messages.last().map(|m| m["role"] != "user").unwrap_or(true) {
+    if history.last().map(|m| m["role"] != "user").unwrap_or(true) {
         return Err(anyhow!("empty question"));
     }
+    let system = if lang == "zh" { SYSTEM_ZH } else { SYSTEM };
+    match provider.as_str() {
+        "anthropic" => anthropic_turn(db, &key, &model, history, system, step).await,
+        "openai" | "deepseek" | "custom" => {
+            openai_turn(db, &provider, &key, &model, &base_url, history, system, step).await
+        }
+        other => Err(anyhow!(
+            "Ask CVEDeck supports Anthropic, OpenAI, DeepSeek and any OpenAI-compatible custom endpoint (current provider: {other}). Change it in Settings → AI."
+        )),
+    }
+}
+
+async fn anthropic_turn(
+    db: &Mutex<Connection>,
+    key: &str,
+    model: &str,
+    mut messages: Vec<Value>,
+    system: &str,
+    step: impl Fn(&str, &Value),
+) -> Result<String> {
+    let tools = tools();
     for _ in 0..10 {
-        let resp = ai::anthropic_call(&key, &model, SYSTEM, &messages, &tools).await?;
+        let resp = ai::anthropic_call(key, model, system, &messages, &tools).await?;
         let content = resp["content"].clone();
         // Append the full content (thinking + tool_use blocks) unchanged.
         messages.push(json!({ "role": "assistant", "content": content }));
@@ -189,6 +229,83 @@ pub async fn turn(db: &Mutex<Connection>, history: Vec<Value>, step: impl Fn(&st
             });
         }
         messages.push(json!({ "role": "user", "content": results }));
+    }
+    Err(anyhow!("The assistant needed too many lookups; try a narrower question."))
+}
+
+async fn openai_turn(
+    db: &Mutex<Connection>,
+    provider: &str,
+    key: &str,
+    model: &str,
+    base_url: &str,
+    history: Vec<Value>,
+    system: &str,
+    step: impl Fn(&str, &Value),
+) -> Result<String> {
+    let (url, default_model, label) = match provider {
+        "custom" => (ai::custom_url(base_url)?, "", "Custom provider"),
+        _ => {
+            let Some((url, default_model)) = ai::openai_compat_endpoint(provider) else {
+                return Err(anyhow!("No chat endpoint for provider {provider}"));
+            };
+            (url, default_model, if provider == "deepseek" { "DeepSeek" } else { "OpenAI" })
+        }
+    };
+    if provider == "custom" && model.trim().is_empty() {
+        return Err(anyhow!("Set a model for the custom provider in Settings → AI."));
+    }
+    let model = if model.trim().is_empty() { default_model } else { model.trim() };
+    let tools = openai_tools();
+    let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
+    messages.push(json!({ "role": "system", "content": system }));
+    messages.extend(history);
+    for _ in 0..10 {
+        let body = json!({
+            "model": model,
+            "max_tokens": 8192,
+            "messages": messages,
+            "tools": tools,
+        });
+        let v = ai::openai_compat(url, label, key, &body).await?;
+        let msg = v["choices"]
+            .as_array()
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("message"))
+            .cloned()
+            .ok_or_else(|| anyhow!("Unexpected {label} response"))?;
+        let calls: Vec<Value> = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if calls.is_empty() {
+            return ai::completion_text(&v)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("{label} returned an empty answer"));
+        }
+        let mut assistant = json!({ "role": "assistant", "content": msg["content"].clone(), "tool_calls": calls });
+        if assistant["content"].is_null() {
+            assistant["content"] = json!("");
+        }
+        messages.push(assistant);
+        for call in &calls {
+            let name = call["function"]["name"].as_str().unwrap_or("");
+            let args: Value = call["function"]["arguments"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_else(|| json!({}));
+            step(name, &args);
+            let out = {
+                let conn = db.lock().map_err(|_| anyhow!("database busy"))?;
+                run_tool(&conn, name, &args)
+            };
+            let content = match out {
+                Ok(v) => v.to_string(),
+                Err(e) => format!("Error: {e}"),
+            };
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call["id"].as_str().unwrap_or(""),
+                "content": content,
+            }));
+        }
     }
     Err(anyhow!("The assistant needed too many lookups; try a narrower question."))
 }

@@ -1,5 +1,7 @@
 // Core helpers: backend calls, safe HTML templating, icons, router, toasts, modals.
 
+import { isZh } from "./i18n.js";
+
 const T = window.__TAURI__;
 export const invoke = (cmd, args) => T.core.invoke(cmd, args);
 export const listen = (ev, cb) => T.event.listen(ev, cb);
@@ -50,19 +52,20 @@ export const fmtDate = (s) => {
   if (!s) return "";
   const d = new Date(s.length <= 10 ? s + "T00:00:00Z" : s.endsWith("Z") ? s : s + "Z");
   if (isNaN(d)) return s.slice(0, 10);
-  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+  return d.toLocaleDateString(isZh() ? "zh-CN" : "en-GB", { day: "numeric", month: "short", year: "numeric" });
 };
 export const ago = (s) => {
   if (!s) return "";
   const d = new Date(s.length <= 10 ? s + "T00:00:00Z" : s.endsWith("Z") ? s : s + "Z");
   const sec = (Date.now() - d) / 1000;
   if (isNaN(sec)) return "";
-  if (sec < 60) return "just now";
-  if (sec < 3600) return `${Math.floor(sec / 60)} min ago`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} h ago`;
-  if (sec < 86400 * 30) return `${Math.floor(sec / 86400)} d ago`;
-  if (sec < 86400 * 365) return `${Math.floor(sec / 86400 / 30)} mo ago`;
-  return `${Math.floor(sec / 86400 / 365)} y ago`;
+  const zh = isZh();
+  if (sec < 60) return zh ? "刚刚" : "just now";
+  if (sec < 3600) return zh ? `${Math.floor(sec / 60)} 分钟前` : `${Math.floor(sec / 60)} min ago`;
+  if (sec < 86400) return zh ? `${Math.floor(sec / 3600)} 小时前` : `${Math.floor(sec / 3600)} h ago`;
+  if (sec < 86400 * 30) return zh ? `${Math.floor(sec / 86400)} 天前` : `${Math.floor(sec / 86400)} d ago`;
+  if (sec < 86400 * 365) return zh ? `${Math.floor(sec / 86400 / 30)} 个月前` : `${Math.floor(sec / 86400 / 30)} mo ago`;
+  return zh ? `${Math.floor(sec / 86400 / 365)} 年前` : `${Math.floor(sec / 86400 / 365)} y ago`;
 };
 export const pct = (x, d = 1) => (x == null ? "—" : (x * 100).toFixed(d) + "%");
 export const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return u; } };

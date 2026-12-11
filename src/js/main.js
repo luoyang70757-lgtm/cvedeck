@@ -9,6 +9,7 @@ import { initAsk, toggleAsk } from "./chat.js";
 import { learnHome, learnPlatform, learnTool } from "./views/learn.js";
 import { vuln } from "./views/vuln.js";
 import { settings } from "./views/settings.js";
+import { setLang, isZh, localize, startI18n } from "./i18n.js";
 
 // ---------------------------------------------------------------- theme (follows the desktop)
 let themeSig = "";
@@ -163,6 +164,10 @@ async function boot() {
   shell();
   await loadCategories().catch(() => {});
   store.settings = await invoke("get_settings").catch(() => null);
+  setLang(store.settings?.ui_lang);
+  if (isZh()) document.documentElement.lang = "zh-CN";
+  localize();
+  startI18n();
   $("#n-cats").textContent = store.cats.length || "";
 
   route(/^\/home$/, home);

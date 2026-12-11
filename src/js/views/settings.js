@@ -1,6 +1,6 @@
 import { html, icon, invoke, $, $$, toast, fmtNum, fmtDate, ago, store, openUrl } from "../core.js";
 
-const PROVIDERS = [["anthropic", "Anthropic (Claude)"], ["openai", "OpenAI"], ["gemini", "Google Gemini"]];
+const PROVIDERS = [["anthropic", "Anthropic (Claude)"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["custom", "Custom (OpenAI-compatible)"], ["gemini", "Google Gemini"]];
 
 export async function settings({ view }) {
   const s = (store.settings = await invoke("get_settings"));
@@ -15,6 +15,8 @@ export async function settings({ view }) {
           <dl class="kv"><dt>Last sync</dt><dd>${st.last_sync ? `${fmtDate(st.last_sync)} · ${ago(st.last_sync)}` : "never"}</dd>
             <dt>Newest entry</dt><dd>${fmtDate(st.newest)}</dd>
             <dt>Database</dt><dd>${(st.db_bytes / 1048576).toFixed(0)} MB · <span class="mono" style="font-size:12px">${s.data_dir}</span></dd></dl>
+          <div class="field" style="margin-top:14px"><label>Language / 语言</label>
+            <select class="input" id="s-lang"><option value="en" ${s.ui_lang !== "zh" ? "selected" : ""}>English</option><option value="zh" ${s.ui_lang === "zh" ? "selected" : ""}>简体中文</option></select></div>
           <div class="field" style="margin-top:14px"><label>Automatic sync when the data is older than</label>
             <select class="input" id="s-auto">${[[0, "Never (manual only)"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"], [24, "1 day"], [72, "3 days"]].map(([v, l]) => html`<option value="${v}" ${s.auto_sync_hours == v ? "selected" : ""}>${l}</option>`)}</select></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -32,13 +34,15 @@ export async function settings({ view }) {
       <div>
         <div class="box"><h3>${icon("lucide:sparkles")}AI deep dive</h3>
           <div class="field"><label>Provider</label><select class="input" id="s-prov">${PROVIDERS.map(([v, l]) => html`<option value="${v}" ${s.ai_provider === v ? "selected" : ""}>${l}</option>`)}</select></div>
-          <div class="field"><label>Model (empty = provider default)</label><input class="input" id="s-model" value="${s.ai_model}" placeholder="claude-opus-5-5"></div>
+          <div class="field"><label>Custom endpoint (only for “Custom”)</label><input class="input" id="s-baseurl" value="${s.ai_base_url}" placeholder="https://api.example.com/v1/chat/completions"></div>
+          <div class="field"><label>Model (empty = provider default)</label><input class="input" id="s-model" value="${s.ai_model}" placeholder="${s.ai_provider === "deepseek" ? "deepseek-chat" : s.ai_provider === "custom" ? "your model, e.g. qwen-plus" : "claude-opus-5-5"}"></div>
           <div class="field"><label>API key ${s.ai_key_set ? "— a key is saved" : ""}</label><input class="input" id="s-key" type="password" placeholder="${s.ai_key_set ? "••••••••  (leave empty to keep)" : "paste your key"}"></div>
           <div class="field"><label>Automatic write-ups after each sync</label>
             <div style="display:flex;gap:8px"><select class="input" id="s-aiauto" style="flex:1"><option value="1" ${s.ai_auto ? "selected" : ""}>On — new KEV entries and fresh critical / exploited CVEs</option><option value="0" ${!s.ai_auto ? "selected" : ""}>Off</option></select>
             <input class="input" id="s-aicount" type="number" min="1" max="200" value="${s.ai_auto_count}" style="width:90px" title="Max write-ups per sync"></div></div>
           <button class="btn primary" id="s-ai-save">${icon("lucide:save")}Save AI settings</button>
-          <p class="faint" style="font-size:12px;margin-top:10px">The key stays in your local database and is only sent to the provider you choose.</p>
+          <p class="faint" style="font-size:12px;margin-top:10px">The key stays in your local database and is only sent to the provider you choose — for Custom, to the endpoint above.
+            Ask CVEDeck needs tool calling: use <span class="mono">deepseek-chat</span> for DeepSeek, or a tool-capable model for Custom.</p>
         </div>
         <div class="box"><h3>${icon("si:github")}GitHub token (optional)</h3>
           <p class="desc s">Live PoC search uses GitHub's API: 10 searches/minute without a token, 30 with one. A fine-grained token with no permissions is enough.</p>
@@ -62,6 +66,10 @@ export async function settings({ view }) {
       </div>
     </div>`);
   $("#s-auto", view).onchange = (e) => invoke("set_setting", { key: "auto_sync_hours", value: e.target.value }).then(() => toast("Saved"));
+  $("#s-lang", view).onchange = async (e) => {
+    await invoke("set_setting", { key: "ui_lang", value: e.target.value });
+    window.location.reload();
+  };
   $("#s-sync", view).onclick = () => { invoke("sync_start", { full: false }); toast("Sync started"); };
   $("#s-full", view).onclick = () => { invoke("sync_start", { full: true }); toast("Full rebuild started"); };
   $$("[data-eco]", view).forEach((b) => (b.onclick = async () => {
@@ -72,6 +80,7 @@ export async function settings({ view }) {
   }));
   $("#s-ai-save", view).onclick = async () => {
     await invoke("set_setting", { key: "ai_provider", value: $("#s-prov", view).value });
+    await invoke("set_setting", { key: "ai_base_url", value: $("#s-baseurl", view).value.trim() });
     await invoke("set_setting", { key: "ai_model", value: $("#s-model", view).value });
     const k = $("#s-key", view).value.trim();
     if (k) await invoke("set_setting", { key: "ai_key", value: k });
