@@ -7,15 +7,19 @@ use super::{Batch, Ctx};
 use crate::db::{self, VulnIn};
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+
+type PkgKey = (String, String, String, String);
 
 pub const ECOSYSTEMS: &[&str] = &[
     "PyPI", "npm", "Maven", "Go", "crates.io", "NuGet", "Packagist", "RubyGems", "Pub", "Hex",
     "Hackage", "CRAN", "SwiftURL", "GitHub Actions", "Julia", "opam", "VSCode",
 ];
 
-pub fn sync(ctx: &Ctx, ecosystems: &[String]) -> Result<usize> {
+pub fn sync(ctx: &Ctx, ecosystems: &[String]) -> Result<(usize, Vec<String>)> {
     let mut total = 0;
+    let mut errs: Vec<String> = Vec::new();
     let n = ecosystems.len().max(1) as f64;
     for (i, eco) in ecosystems.iter().enumerate() {
         if ctx.cancelled() {
@@ -26,29 +30,65 @@ pub fn sync(ctx: &Ctx, ecosystems: &[String]) -> Result<usize> {
             eco.replace(' ', "%20")
         );
         ctx.report("OSV / GitHub Advisories", eco, i as f64 / n);
-        let Some(path) = ctx.fetch(&url, "OSV / GitHub Advisories", eco)? else {
-            continue;
-        };
-        total += import_zip(ctx, &path, eco)?;
-        ctx.commit_meta();
+        match ctx.fetch(&url, "OSV / GitHub Advisories", eco) {
+            Ok(Some(path)) => match import_zip(ctx, &path, eco) {
+                Ok(n_eco) => {
+                    total += n_eco;
+                    ctx.commit_meta();
+                }
+                Err(e) => {
+                    ctx.discard_meta();
+                    let _ = ctx.conn.execute_batch("ROLLBACK;");
+                    if ctx.cancelled() {
+                        break;
+                    }
+                    errs.push(format!("{eco}: {e}"));
+                }
+            },
+            Ok(None) => continue,
+            Err(e) => {
+                ctx.discard_meta();
+                if ctx.cancelled() {
+                    break;
+                }
+                errs.push(format!("{eco}: {e}"));
+            }
+        }
     }
     ctx.report("OSV / GitHub Advisories", &format!("{total} package advisories"), 1.0);
-    Ok(total)
+    Ok((total, errs))
 }
 
 fn import_zip(ctx: &Ctx, path: &std::path::Path, eco: &str) -> Result<usize> {
     let f = std::fs::File::open(path)?;
     let mut z = zip::ZipArchive::new(std::io::BufReader::new(f))?;
-    // Re-import this ecosystem's package rows from scratch.
-    ctx.conn.execute(
-        "DELETE FROM packages WHERE ecosystem = ?1",
-        [eco],
-    )?;
+    let mut existing: HashMap<PkgKey, (String, String)> = HashMap::new();
+    {
+        let mut st = ctx.conn.prepare(
+            "SELECT vuln_id, ecosystem, name, advisory, introduced, fixed
+             FROM packages
+             WHERE ecosystem = ?1 OR ecosystem LIKE ?2",
+        )?;
+        let like = format!("{eco}:%");
+        let mut rows = st.query(rusqlite::params![eco, like])?;
+        while let Some(r) = rows.next()? {
+            existing.insert(
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?),
+                (r.get(4)?, r.get(5)?),
+            );
+        }
+    }
+    let mut seen: HashSet<PkgKey> = HashSet::with_capacity(existing.len());
     let mut b = Batch::begin(ctx.conn, 3000)?;
     let mut n = 0;
     let len = z.len();
     let mut buf = String::new();
     for i in 0..len {
+        if ctx.cancelled() {
+            drop(b);
+            let _ = ctx.conn.execute_batch("ROLLBACK;");
+            return Err(anyhow::anyhow!("cancelled"));
+        }
         let mut e = match z.by_index(i) {
             Ok(e) => e,
             Err(_) => continue,
@@ -66,17 +106,42 @@ fn import_zip(ctx: &Ctx, path: &std::path::Path, eco: &str) -> Result<usize> {
         if v["withdrawn"].is_string() {
             continue;
         }
-        n += import_entry(ctx, &v, eco)?;
+        n += import_entry(ctx, &v, eco, &existing, &mut seen)?;
         b.tick()?;
         if i % 2000 == 0 {
             ctx.report("OSV / GitHub Advisories", &format!("{eco} — {i}/{len}"), -1.0);
+        }
+    }
+    {
+        let mut del = ctx.conn.prepare_cached(
+            "DELETE FROM packages WHERE vuln_id = ?1 AND ecosystem = ?2 AND name = ?3 AND advisory = ?4",
+        )?;
+        let mut mark_dirty = ctx.conn.prepare_cached(
+            "INSERT INTO vuln_dirty(id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = ?1)",
+        )?;
+        let mut mark_counts = ctx.conn.prepare_cached(
+            "INSERT INTO vuln_counts(id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = ?1)",
+        )?;
+        for k in existing.keys() {
+            if !seen.contains(k) {
+                del.execute(rusqlite::params![k.0, k.1, k.2, k.3])?;
+                mark_dirty.execute(rusqlite::params![k.0])?;
+                mark_counts.execute(rusqlite::params![k.0])?;
+                b.tick()?;
+            }
         }
     }
     b.commit()?;
     Ok(n)
 }
 
-fn import_entry(ctx: &Ctx, v: &Value, eco: &str) -> Result<usize> {
+fn import_entry(
+    ctx: &Ctx,
+    v: &Value,
+    eco: &str,
+    existing: &HashMap<PkgKey, (String, String)>,
+    seen: &mut HashSet<PkgKey>,
+) -> Result<usize> {
     let osv_id = v["id"].as_str().unwrap_or("").to_string();
     let aliases: Vec<String> = v["aliases"]
         .as_array()
@@ -245,7 +310,15 @@ fn import_entry(ctx: &Ctx, v: &Value, eco: &str) -> Result<usize> {
             db::upsert_vuln(ctx.conn, &vin)?;
         }
         for (pe, pn, intro, fixed) in &pkgs {
-            db::upsert_package(ctx.conn, id, pe, pn, intro, fixed, &osv_id)?;
+            let key: PkgKey = (id.clone(), pe.clone(), pn.clone(), osv_id.clone());
+            let first_seen = seen.insert(key.clone());
+            let unchanged = first_seen
+                && existing
+                    .get(&key)
+                    .is_some_and(|(oi, of)| oi == intro && of == fixed);
+            if !unchanged {
+                db::upsert_package(ctx.conn, id, pe, pn, intro, fixed, &osv_id)?;
+            }
             written += 1;
         }
     }

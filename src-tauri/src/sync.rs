@@ -67,6 +67,15 @@ pub fn run(
     emit: &(dyn Fn(&Status) + Send + Sync),
 ) -> Result<()> {
     std::fs::create_dir_all(cache)?;
+    // Clean up stale partial downloads left by interrupted runs.
+    if let Ok(entries) = std::fs::read_dir(cache) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("part") {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
     let conn = db::open(db_path)?;
     if opts.force {
         db::clear_feed_meta(&conn)?;
@@ -168,7 +177,14 @@ pub fn run(
     // 9. Packages / advisories.
     if !ctx.cancelled() && !opts.osv.is_empty() {
         match feeds::osv::sync(&ctx, &opts.osv) {
-            Ok(n) => log(format!("OSV / GitHub Advisories: {n} affected-package records")),
+            Ok((n, errs)) => {
+                if n > 0 || errs.is_empty() {
+                    log(format!("OSV / GitHub Advisories: {n} affected-package records"));
+                }
+                for e in errs {
+                    fail("OSV", anyhow::anyhow!(e));
+                }
+            }
             Err(e) => fail("OSV", e),
         }
     }
@@ -178,21 +194,26 @@ pub fn run(
             fail("Indexing", e);
         }
     }
+    let _ = db::set_setting(&conn, "last_sync", &db::now());
+    // The Home aggregates are keyed by `last_sync`; every sync changes that
+    // stamp, so the next launch would recompute them on the UI thread. Do it
+    // here, with the freshly written pages still warm, before AI write-ups
+    // (which can take minutes and do not affect Home/stats aggregates).
+    if !ctx.cancelled() {
+        progress("Indexing", "warming caches", 0.99);
+        crate::precompute_caches(&conn);
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
     // 11. AI write-ups for what just landed (only with a configured key).
     if !ctx.cancelled() {
         match ai_digest(&ctx) {
             Ok(0) => {}
-            Ok(n) => log(format!("AI: {n} new write-ups generated")),
+            Ok(n) => {
+                log(format!("AI: {n} new write-ups generated"));
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
             Err(e) => fail("AI write-ups", e),
         }
-    }
-    let _ = db::set_setting(&conn, "last_sync", &db::now());
-    // The Home aggregates are keyed by `last_sync`; every sync changes that
-    // stamp, so the next launch would recompute them on the UI thread. Do it
-    // here, with the freshly written pages still warm, before announcing done.
-    if !ctx.cancelled() {
-        progress("Indexing", "warming caches", 0.99);
-        crate::precompute_caches(&conn);
     }
     let snap = {
         let mut s = status.lock().unwrap();

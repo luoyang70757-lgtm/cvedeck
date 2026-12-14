@@ -592,6 +592,9 @@ fn start_sync(app: &tauri::AppHandle, full: bool) -> Res<()> {
                 if let Ok(mut h) = st.home_cache.lock() {
                     *h = None;
                 }
+                if let Ok(c) = st.db.lock() {
+                    let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                }
             }
             let _ = app2.emit("sync-done", ());
         })
@@ -825,6 +828,7 @@ pub fn run() {
         let c = db::open(&data_dir().join("cvedeck.db")).expect("open db");
         let p = |s: &str, d: &str, f: f64| eprintln!("{s} {d} {:.0}%", f * 100.0);
         sync::reindex(&c, &p).expect("reindex");
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         return;
     }
 

@@ -131,6 +131,7 @@ impl<'a> Ctx<'a> {
                     return Ok(Some(path));
                 }
                 Err(e) => {
+                    let _ = std::fs::remove_file(path.with_extension("part"));
                     last_err = e.to_string();
                     if last_err == "cancelled" {
                         return Err(e);
@@ -157,6 +158,10 @@ impl<'a> Ctx<'a> {
                 let _ = crate::db::set_feed_meta(self.conn, &u, &e, &l);
             }
         });
+    }
+
+    pub fn discard_meta(&self) {
+        PENDING.with(|p| p.borrow_mut().clear());
     }
 }
 

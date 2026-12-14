@@ -15,9 +15,9 @@ import { setLang, isZh, localize, startI18n } from "./i18n.js";
 let themeSig = "";
 async function applyTheme() {
   const t = await invoke("desktop_theme").catch(() => null);
-  if (!t) return;
+  if (!t) return false;
   const sig = JSON.stringify(t);
-  if (sig === themeSig) return;
+  if (sig === themeSig) return true;
   themeSig = sig;
   const l = t.latto || {};
   const set = (k, v) => v && document.documentElement.style.setProperty(k, v);
@@ -38,6 +38,7 @@ async function applyTheme() {
   set("--red", l.red || t.red);
   set("--green", l.green || t.green);
   set("--yellow", l.yellow || t.yellow);
+  return true;
 }
 
 // ---------------------------------------------------------------- shell
@@ -113,6 +114,11 @@ async function renderLib() {
 
 // ---------------------------------------------------------------- sync bar
 let lastStats = null;
+function renderStatsBar() {
+  if (!lastStats || syncRunning) return;
+  $("#b-t").textContent = lastStats.total ? "Library up to date" : "Library empty";
+  $("#b-s").textContent = lastStats.last_sync ? `Last sync ${ago(lastStats.last_sync)} · newest ${lastStats.newest?.slice(0, 10) || "—"}` : "Run the first sync to build your library";
+}
 async function refreshStats() {
   lastStats = await invoke("stats").catch(() => null);
   if (!lastStats) return;
@@ -121,10 +127,7 @@ async function refreshStats() {
     <div class="stat"><b>${fmtCompact(lastStats.total)}</b><span>vulns</span></div>
     <div class="stat"><b style="color:var(--red)">${fmtCompact(lastStats.kev)}</b><span>exploited</span></div>
     <div class="stat"><b>${fmtCompact(lastStats.with_exploit)}</b><span>w/ exploit</span></div>`);
-  if (!syncRunning) {
-    $("#b-t").textContent = lastStats.total ? "Library up to date" : "Library empty";
-    $("#b-s").textContent = lastStats.last_sync ? `Last sync ${ago(lastStats.last_sync)} · newest ${lastStats.newest?.slice(0, 10) || "—"}` : "Run the first sync to build your library";
-  }
+  renderStatsBar();
 }
 let syncRunning = false;
 function onSync(s) {
@@ -159,8 +162,7 @@ function onSync(s) {
 // ---------------------------------------------------------------- boot
 async function boot() {
   await loadSprite();
-  await applyTheme();
-  setInterval(applyTheme, 4000);
+  if (await applyTheme()) setInterval(applyTheme, 4000);
   shell();
   await loadCategories().catch(() => {});
   store.settings = await invoke("get_settings").catch(() => null);
@@ -256,7 +258,7 @@ async function boot() {
   });
   onSync(await invoke("sync_status"));
   await refreshStats();
-  setInterval(refreshStats, 60000);
+  setInterval(renderStatsBar, 60000);
 
   window.addEventListener("hashchange", render);
   const start = await invoke("startup_route").catch(() => null);

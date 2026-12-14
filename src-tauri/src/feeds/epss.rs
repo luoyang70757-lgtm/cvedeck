@@ -17,7 +17,7 @@ pub fn sync(ctx: &Ctx) -> Result<usize> {
     let mut b = Batch::begin(ctx.conn, 20000)?;
     let mut st = ctx
         .conn
-        .prepare_cached("UPDATE vulns SET epss = ?2, epss_pct = ?3 WHERE id = ?1")?;
+        .prepare_cached("UPDATE vulns SET epss = ?2, epss_pct = ?3 WHERE id = ?1 AND (epss IS NOT ?2 OR epss_pct IS NOT ?3)")?;
     let mut n = 0;
     for line in r.lines() {
         let line = line?;

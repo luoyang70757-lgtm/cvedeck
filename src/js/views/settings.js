@@ -18,7 +18,7 @@ export async function settings({ view }) {
           <div class="field" style="margin-top:14px"><label>Language / 语言</label>
             <select class="input" id="s-lang"><option value="en" ${s.ui_lang !== "zh" ? "selected" : ""}>English</option><option value="zh" ${s.ui_lang === "zh" ? "selected" : ""}>简体中文</option></select></div>
           <div class="field" style="margin-top:14px"><label>Automatic sync when the data is older than</label>
-            <select class="input" id="s-auto">${[[0, "Never (manual only)"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"], [24, "1 day"], [72, "3 days"]].map(([v, l]) => html`<option value="${v}" ${s.auto_sync_hours == v ? "selected" : ""}>${l}</option>`)}</select></div>
+            <select class="input" id="s-auto">${[[0, "Never (manual only)"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"], [24, "1 day"], [72, "3 days"], [168, "7 days"]].map(([v, l]) => html`<option value="${v}" ${s.auto_sync_hours == v ? "selected" : ""}>${l}</option>`)}</select></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn primary" id="s-sync" ${sync.running ? "disabled" : ""}>${icon("lucide:refresh-cw")}Sync now</button>
             <button class="btn" id="s-full" ${sync.running ? "disabled" : ""}>${icon("lucide:database")}Full rebuild</button>

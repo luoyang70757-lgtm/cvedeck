@@ -11,7 +11,7 @@ const EXTRA = {
   Done: "完成",
   Failed: "失败",
   "Finished with warnings": "完成但有警告",
-  "AI write-ups": "AI 写up",
+  "AI write-ups": "AI 自动解析",
   "up to date": "已是最新",
   "Library up to date": "库已是最新",
   "Library empty": "库为空",
@@ -42,7 +42,7 @@ const UI = {
   "Newest vulnerabilities — hover to pause": "最新漏洞 — 悬停暂停",
   "Open the best available exploit": "打开最佳可用利用",
   "Open the hottest one": "打开最热的一个",
-  "Max write-ups per sync": "每次同步最多写-up 数",
+  "Max write-ups per sync": "每次同步最多生成篇数",
   "php, mysql, openssl, nginx, exchange…": "php、mysql、openssl、nginx、exchange…",
   "vulnerability library": "漏洞库", "Local library": "本地库",
   vulns: "漏洞", exploited: "已被利用", "w/ exploit": "有利用",
@@ -52,6 +52,7 @@ const UI = {
   "Ransomware favourites": "勒索软件常客", "Hall of fame": "名人堂", "Fresh proof-of-concepts": "最新 PoC",
   "Scan it with nuclei": "用 Nuclei 扫描", "Critical this month": "本月严重漏洞", "Trending now": "当前趋势",
   vulnerabilities: "漏洞", "exploited in the wild": "已被在野利用", "with public exploit": "有公开利用",
+  "Never (manual only)": "从不（仅手动）", "3 hours": "3 小时", "6 hours": "6 小时", "12 hours": "12 小时", "1 day": "1 天", "3 days": "3 天", "7 days": "7 天",
   categories: "分类", "critical severity": "严重级别", "highest exploit probability": "最高利用概率",
 };
 const D = { ...ZH, ...EXTRA, ...UI };

@@ -268,7 +268,7 @@ pub fn init(conn: &Connection) -> Result<()> {
     // statement that fired them. An `INSERT ... ON CONFLICT DO UPDATE` (the
     // upsert path used by every feed) aborts a trigger's `INSERT OR IGNORE`,
     // which is why the markers use `WHERE NOT EXISTS` instead.
-    if get_setting(conn, "index:triggers_v") != "3" {
+    if get_setting(conn, "index:triggers_v") != "4" {
         conn.execute_batch(
             "
         DROP TRIGGER IF EXISTS vulns_dirty_ai;
@@ -290,12 +290,30 @@ pub fn init(conn: &Connection) -> Result<()> {
         END;
         CREATE TRIGGER vulns_dirty_au AFTER UPDATE OF
             description, modified, cwes, cpes, vendor, product, aliases, alt_title, kev, kev_name
-        ON vulns BEGIN
-            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
+        ON vulns
+        WHEN old.description IS NOT new.description
+          OR old.modified IS NOT new.modified
+          OR old.cwes IS NOT new.cwes
+          OR old.cpes IS NOT new.cpes
+          OR old.vendor IS NOT new.vendor
+          OR old.product IS NOT new.product
+          OR old.aliases IS NOT new.aliases
+          OR old.alt_title IS NOT new.alt_title
+          OR old.kev IS NOT new.kev
+          OR old.kev_name IS NOT new.kev_name
+        BEGIN
+            INSERT INTO vulns_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
         END;
         CREATE TRIGGER vulns_signal_au AFTER UPDATE OF
             epss, epss_pct, cvss, kev, kev_ransomware, published
-        ON vulns BEGIN
+        ON vulns
+        WHEN old.epss IS NOT new.epss
+          OR old.epss_pct IS NOT new.epss_pct
+          OR old.cvss IS NOT new.cvss
+          OR old.kev IS NOT new.kev
+          OR old.kev_ransomware IS NOT new.kev_ransomware
+          OR old.published IS NOT new.published
+        BEGIN
             INSERT INTO vuln_signal(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_signal WHERE id = new.id);
         END;
         CREATE TRIGGER exploits_dirty_ai AFTER INSERT ON exploits BEGIN
@@ -323,7 +341,7 @@ pub fn init(conn: &Connection) -> Result<()> {
         END;
         ",
         )?;
-        let _ = set_setting(conn, "index:triggers_v", "3");
+        let _ = set_setting(conn, "index:triggers_v", "4");
     }
     // One-time bookkeeping for databases indexed by an older build.
     if get_setting(conn, "index:seeded") != "1" {
