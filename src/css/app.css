@@ -525,6 +525,11 @@ p { margin: 0 0 10px; }
 .avail div .i { width: 18px; height: 18px; }
 .avail div.yes .i { color: var(--green); }
 .avail div b { margin-left: auto; font-family: var(--mono); }
+.avail button { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--hover); font-size: 13px; font-weight: 600; border: 0; color: inherit; text-align: left; font-family: inherit; cursor: pointer; transition: background .15s; }
+.avail button:hover { background: var(--hover-2); }
+.avail button .i { width: 18px; height: 18px; }
+.avail button.yes .i { color: var(--green); }
+.avail button b { margin-left: auto; font-family: var(--mono); }
 
 /* lists */
 .xl { display: flex; flex-direction: column; gap: 8px; }

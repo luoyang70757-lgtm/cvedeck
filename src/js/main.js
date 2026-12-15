@@ -114,10 +114,21 @@ async function renderLib() {
 
 // ---------------------------------------------------------------- sync bar
 let lastStats = null;
+let lastSync = null;
 function renderStatsBar() {
   if (!lastStats || syncRunning) return;
+  // A finished sync with warnings keeps its warning text: the exclamation
+  // icon alone next to "Library up to date" is contradictory and hides the cause.
+  const errs = lastSync?.errors || [];
+  if (errs.length) {
+    $("#b-t").textContent = "Sync finished with warnings";
+    $("#b-s").textContent = errs.join(" · ");
+    $("#b-s").title = [...(lastSync.log || []), ...errs].join("\n");
+    return;
+  }
   $("#b-t").textContent = lastStats.total ? "Library up to date" : "Library empty";
   $("#b-s").textContent = lastStats.last_sync ? `Last sync ${ago(lastStats.last_sync)} · newest ${lastStats.newest?.slice(0, 10) || "—"}` : "Run the first sync to build your library";
+  $("#b-s").title = "";
 }
 async function refreshStats() {
   lastStats = await invoke("stats").catch(() => null);
@@ -132,10 +143,12 @@ async function refreshStats() {
 let syncRunning = false;
 function onSync(s) {
   syncRunning = s.running;
+  lastSync = s;
   document.dispatchEvent(new CustomEvent("sync-status", { detail: s }));
   const art = $("#b-art");
   art.classList.toggle("spin", s.running);
   art.innerHTML = String(icon(s.running ? "lucide:loader-circle" : s.errors?.length ? "lucide:triangle-alert" : "lucide:database"));
+  art.title = !s.running && s.errors?.length ? s.errors.join("\n") : "";
   const tr = $("#b-tr");
   if (s.running) {
     $("#b-t").textContent = `Syncing · ${s.stage}`;
