@@ -2,7 +2,7 @@
 //! unchanged feed is not downloaded or parsed again) and writes into SQLite.
 //!
 //! Sources
-//!   nvd        NIST NVD 2.0 yearly + modified feeds (every CVE since 1999)
+//!   nvd        NIST NVD 2.0: yearly bulk feeds for full loads + API 2.0 lastMod incremental sync
 //!   kev        CISA Known Exploited Vulnerabilities
 //!   epss       FIRST EPSS exploit-prediction scores (daily)
 //!   exploitdb  Exploit-DB (OffSec) exploit archive

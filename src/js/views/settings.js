@@ -44,6 +44,10 @@ export async function settings({ view }) {
           <p class="faint" style="font-size:12px;margin-top:10px">The key stays in your local database and is only sent to the provider you choose — for Custom, to the endpoint above.
             Ask CVEDeck needs tool calling: use <span class="mono">deepseek-chat</span> for DeepSeek, or a tool-capable model for Custom.</p>
         </div>
+        <div class="box"><h3>${icon("lucide:key-round")}NVD API key (optional)</h3>
+          <p class="desc s">Incremental syncs use the NVD API 2.0 to pick up newly published or updated CVEs. NVD allows 5 requests per 30 s without a key and 50 with one; a free key (nvd.nist.gov → API key) makes the sync much faster.</p>
+          <div style="display:flex;gap:8px"><input class="input" id="s-nvd" type="password" style="flex:1" placeholder="${s.nvd_api_key_set ? "a key is saved" : "NVD API key"}"><button class="btn" data-key="nvd_api_key" data-in="s-nvd">Save</button></div>
+        </div>
         <div class="box"><h3>${icon("si:github")}GitHub token (optional)</h3>
           <p class="desc s">Live PoC search uses GitHub's API: 10 searches/minute without a token, 30 with one. A fine-grained token with no permissions is enough.</p>
           <div style="display:flex;gap:8px"><input class="input" id="s-gh" type="password" style="flex:1" placeholder="${s.github_token_set ? "a token is saved" : "github_pat_…"}"><button class="btn" id="s-gh-save">Save</button></div>

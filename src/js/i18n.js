@@ -54,6 +54,7 @@ const UI = {
   vulnerabilities: "漏洞", "exploited in the wild": "已被在野利用", "with public exploit": "有公开利用",
   "Never (manual only)": "从不（仅手动）", "3 hours": "3 小时", "6 hours": "6 小时", "12 hours": "12 小时", "1 day": "1 天", "3 days": "3 天", "7 days": "7 天",
   categories: "分类", "critical severity": "严重级别", "highest exploit probability": "最高利用概率",
+  "NVD API key (optional)": "NVD API 密钥（可选）", "NVD API key": "NVD API 密钥", "a key is saved": "已保存密钥",
 };
 const D = { ...ZH, ...EXTRA, ...UI };
 export const t = (s) => (lang === "zh" ? (D[s] ?? s) : s);

@@ -631,6 +631,7 @@ struct SettingsView {
     github_token_set: bool,
     vt_key_set: bool,
     cvedetails_key_set: bool,
+    nvd_api_key_set: bool,
     ai_auto: bool,
     ai_auto_count: i64,
     osv_ecosystems: Vec<String>,
@@ -655,6 +656,7 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
         github_token_set: !db::get_setting(&conn, "github_token").is_empty(),
         vt_key_set: !db::get_setting(&conn, "vt_key").is_empty(),
         cvedetails_key_set: !db::get_setting(&conn, "cvedetails_key").is_empty(),
+        nvd_api_key_set: !db::get_setting(&conn, "nvd_api_key").is_empty(),
         ai_auto: db::get_setting(&conn, "ai_auto") != "0",
         ai_auto_count: db::get_setting(&conn, "ai_auto_count").parse().unwrap_or(12),
         osv_ecosystems: opts.osv,
@@ -666,7 +668,7 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
 
 #[tauri::command]
 fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Res<()> {
-    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_base_url", "ai_key", "ui_lang", "github_token", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count", "vt_key", "cvedetails_key"];
+    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_base_url", "ai_key", "ui_lang", "github_token", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count", "vt_key", "cvedetails_key", "nvd_api_key"];
     if !KEYS.contains(&key.as_str()) {
         return Err(format!("Unknown setting {key}"));
     }

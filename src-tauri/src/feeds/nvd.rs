@@ -1,23 +1,41 @@
-//! NIST NVD 2.0 JSON feeds — the complete CVE corpus.
+//! NIST NVD 2.0 data.
 //!
-//! The yearly files (nvdcve-2.0-YYYY.json.gz, 2002 covers 1999-2002) hold every
-//! CVE; `modified` holds the last 8 days of changes. We stream-parse them: the
-//! `vulnerabilities` array is visited one element at a time, so even the
-//! largest year never sits in memory as a whole.
+//! Full corpus / first run / `--full`: stream-parse the official yearly +
+//! modified JSON feeds (nvdcve-2.0-YYYY.json.gz), visiting the
+//! `vulnerabilities` array one element at a time so even the largest year
+//! never sits in memory as a whole.
+//!
+//! Regular incremental syncs: query the NVD API 2.0
+//! (`services.nvd.nist.gov/rest/json/cves/2.0`) by `lastModStartDate` /
+//! `lastModEndDate` windows (max 120 days per window) so freshly published or
+//! updated CVEs are picked up without waiting for the static feed files.
 
 use super::{norm_date, Batch, Ctx};
 use crate::db::{self, VulnIn};
 use anyhow::Result;
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, TimeZone, Utc};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::fmt;
 
 const BASE: &str = "https://nvd.nist.gov/feeds/json/cve/2.0";
+const API_BASE: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+const API_PAGE: i64 = 2000;
+const API_WINDOW_DAYS: i64 = 119;
 
 #[derive(Deserialize)]
 struct Item {
     cve: Cve,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiResponse {
+    #[serde(default)]
+    total_results: i64,
+    #[serde(default)]
+    vulnerabilities: Vec<Item>,
 }
 
 #[derive(Deserialize)]
@@ -379,6 +397,30 @@ impl<'de, 'f, F: FnMut(Item)> Visitor<'de> for Items<'f, F> {
     }
 }
 
+/// Upsert one parsed CVE (or remove it when NVD now marks it Rejected).
+/// Returns `Ok(true)` when imported, `Ok(false)` when removed.
+fn store_item(conn: &rusqlite::Connection, it: Item) -> Result<bool> {
+    let id = it.cve.id.clone();
+    let rows = cpe_rows(&it.cve);
+    match convert(it.cve) {
+        Some(v) => {
+            db::upsert_vuln(conn, &v)?;
+            db::replace_cpe_rows(conn, &v.id, &rows)?;
+            if !v.kev_name.is_empty() {
+                let _ = conn.execute(
+                    "UPDATE vulns SET kev_name = ?2 WHERE id = ?1 AND kev_name = ''",
+                    rusqlite::params![v.id, v.kev_name],
+                );
+            }
+            Ok(true)
+        }
+        None => {
+            let _ = conn.execute("DELETE FROM vulns WHERE id = ?1", [&id]);
+            Ok(false)
+        }
+    }
+}
+
 /// Import one feed file. Returns (imported, rejected-removed).
 fn import_file(ctx: &Ctx, path: &std::path::Path, label: &str) -> Result<(usize, usize)> {
     let reader = std::io::BufReader::with_capacity(1 << 20, super::gz_reader(path)?);
@@ -391,29 +433,12 @@ fn import_file(ctx: &Ctx, path: &std::path::Path, label: &str) -> Result<(usize,
         if err.is_some() {
             return;
         }
-        let id = it.cve.id.clone();
-        let rows = cpe_rows(&it.cve);
-        match convert(it.cve) {
-            Some(v) => {
-                if let Err(e) = db::upsert_vuln(ctx.conn, &v) {
-                    err = Some(e);
-                    return;
-                }
-                if let Err(e) = db::replace_cpe_rows(ctx.conn, &v.id, &rows) {
-                    err = Some(e);
-                    return;
-                }
-                if !v.kev_name.is_empty() {
-                    let _ = ctx.conn.execute(
-                        "UPDATE vulns SET kev_name = ?2 WHERE id = ?1 AND kev_name = ''",
-                        rusqlite::params![v.id, v.kev_name],
-                    );
-                }
-                n += 1;
-            }
-            None => {
-                let _ = ctx.conn.execute("DELETE FROM vulns WHERE id = ?1", [&id]);
-                removed += 1;
+        match store_item(ctx.conn, it) {
+            Ok(true) => n += 1,
+            Ok(false) => removed += 1,
+            Err(e) => {
+                err = Some(e);
+                return;
             }
         }
         let _ = batch.tick();
@@ -429,19 +454,10 @@ fn import_file(ctx: &Ctx, path: &std::path::Path, label: &str) -> Result<(usize,
     Ok((n, removed))
 }
 
-/// Import the full corpus (first run / rebuild) or just the recent changes.
-pub fn sync(ctx: &Ctx, full: bool) -> Result<usize> {
-    let this_year = chrono::Utc::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
-    let mut feeds: Vec<String> = Vec::new();
-    if full {
-        for y in 2002..=this_year {
-            feeds.push(format!("{y}"));
-        }
-    } else {
-        // The current and previous year change constantly (new CVEs, NVD analysis).
-        feeds.push(format!("{}", this_year - 1));
-        feeds.push(format!("{this_year}"));
-    }
+/// Import the full corpus (first run / rebuild) from the official yearly feeds.
+fn sync_feeds(ctx: &Ctx) -> Result<usize> {
+    let this_year = Utc::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+    let mut feeds: Vec<String> = (2002..=this_year).map(|y| y.to_string()).collect();
     feeds.push("modified".into());
     let total = feeds.len() as f64;
     let mut count = 0;
@@ -462,4 +478,195 @@ pub fn sync(ctx: &Ctx, full: bool) -> Result<usize> {
         }
     }
     Ok(count)
+}
+
+fn parse_utc(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
+        return Some(d.with_timezone(&Utc));
+    }
+    let head: String = s.chars().take(19).collect();
+    let n = NaiveDateTime::parse_from_str(&head, "%Y-%m-%dT%H:%M:%S").ok()?;
+    Some(Utc.from_utc_datetime(&n))
+}
+
+fn api_date(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S.000+00:00").to_string()
+}
+
+fn sleep_cancel(ctx: &Ctx, dur: std::time::Duration) -> Result<()> {
+    let mut left = dur;
+    while !left.is_zero() {
+        if ctx.cancelled() {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        let chunk = left.min(std::time::Duration::from_millis(200));
+        std::thread::sleep(chunk);
+        left -= chunk;
+    }
+    Ok(())
+}
+
+/// One NVD API 2.0 page request with client-side rate limiting and retries.
+/// Without an API key NVD allows 5 requests per rolling 30 seconds (6.2 s
+/// spacing here); with a key 50 per 30 seconds (0.65 s spacing).
+fn api_request(
+    ctx: &Ctx,
+    start_s: &str,
+    end_s: &str,
+    start_index: i64,
+    key: &str,
+    last_req: &mut Option<std::time::Instant>,
+    min_interval: std::time::Duration,
+) -> Result<ApiResponse> {
+    let mut last_err = String::new();
+    for attempt in 1..=5u64 {
+        if ctx.cancelled() {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        if let Some(t) = *last_req {
+            let elapsed = t.elapsed();
+            if elapsed < min_interval {
+                sleep_cancel(ctx, min_interval - elapsed)?;
+            }
+        }
+        *last_req = Some(std::time::Instant::now());
+        let start_idx = start_index.to_string();
+        let page = API_PAGE.to_string();
+        let params = [
+            ("lastModStartDate", start_s),
+            ("lastModEndDate", end_s),
+            ("startIndex", start_idx.as_str()),
+            ("resultsPerPage", page.as_str()),
+        ];
+        let res: Result<ApiResponse> = ctx.rt.block_on(async {
+            let mut req = ctx.http.get(API_BASE).query(&params);
+            if !key.is_empty() {
+                req = req.header("apiKey", key);
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                let snippet: String = body.chars().take(200).collect();
+                return Err(anyhow::anyhow!("HTTP {status}: {snippet}"));
+            }
+            resp.json::<ApiResponse>().await.map_err(|e| anyhow::anyhow!(e))
+        });
+        match res {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 5 {
+                    let short: String = last_err.chars().take(80).collect();
+                    ctx.report("NVD", &format!("API retry {attempt}: {short}"), -1.0);
+                    sleep_cancel(ctx, std::time::Duration::from_secs(6 * attempt))?;
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!("NVD API: {last_err}"))
+}
+
+/// Incremental sync through the NVD API 2.0: fetch CVEs modified since the
+/// last successful API run (or since the newest NVD row we already have),
+/// in windows of at most 120 days, following `startIndex` pagination.
+fn sync_api(ctx: &Ctx) -> Result<usize> {
+    let key = db::get_setting(ctx.conn, "nvd_api_key");
+    let min_interval = if key.is_empty() {
+        std::time::Duration::from_millis(6200)
+    } else {
+        std::time::Duration::from_millis(650)
+    };
+    let now = Utc::now();
+    let mut start = parse_utc(&db::get_setting(ctx.conn, "nvd_api_last"));
+    if start.is_none() {
+        let max_mod: Option<String> = ctx
+            .conn
+            .query_row("SELECT MAX(modified) FROM vulns WHERE source = 'nvd'", [], |r| r.get(0))
+            .ok();
+        start = max_mod.as_deref().and_then(parse_utc);
+    }
+    let mut cur = match start {
+        Some(t) => t - ChronoDuration::minutes(10),
+        None => now - ChronoDuration::days(8),
+    };
+    if cur >= now {
+        cur = now - ChronoDuration::minutes(10);
+    }
+    let mut last_req: Option<std::time::Instant> = None;
+    let mut total = 0usize;
+    while cur < now {
+        if ctx.cancelled() {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        let end = std::cmp::min(cur + ChronoDuration::days(API_WINDOW_DAYS), now);
+        let start_s = api_date(cur);
+        let end_s = api_date(end);
+        let mut start_index: i64 = 0;
+        loop {
+            let resp = api_request(ctx, &start_s, &end_s, start_index, &key, &mut last_req, min_interval)?;
+            let total_results = resp.total_results;
+            let got = resp.vulnerabilities.len();
+            if got == 0 {
+                break;
+            }
+            ctx.report(
+                "NVD",
+                &format!(
+                    "API — {}..{} · {}/{}",
+                    &start_s[..10],
+                    &end_s[..10],
+                    (start_index + got as i64).min(total_results),
+                    total_results
+                ),
+                -1.0,
+            );
+            let mut batch = Batch::begin(ctx.conn, 2000)?;
+            let mut failed: Option<anyhow::Error> = None;
+            for it in resp.vulnerabilities {
+                match store_item(ctx.conn, it) {
+                    Ok(true) => total += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+                if let Err(e) = batch.tick() {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            if let Some(e) = failed {
+                drop(batch);
+                let _ = ctx.conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+            batch.commit()?;
+            start_index += got as i64;
+            if start_index >= total_results {
+                break;
+            }
+        }
+        cur = end;
+    }
+    let _ = db::set_setting(ctx.conn, "nvd_api_last", &now.to_rfc3339());
+    let detail = if total == 0 {
+        "API — up to date".to_string()
+    } else {
+        format!("API — {total} CVE records updated")
+    };
+    ctx.report("NVD", &detail, 1.0);
+    Ok(total)
+}
+
+/// Incremental syncs use the NVD API 2.0; first run / full rebuild use the
+/// official yearly bulk feeds (much cheaper for ~400k CVEs).
+pub fn sync(ctx: &Ctx, full: bool) -> Result<usize> {
+    if full {
+        sync_feeds(ctx)
+    } else {
+        sync_api(ctx)
+    }
 }

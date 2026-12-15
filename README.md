@@ -69,7 +69,7 @@ git clone https://github.com/HACKER2025998/cvedeck && cd cvedeck
 
 On Windows, `install.ps1` installs Rust and the Visual Studio C++ Build Tools with winget if they are missing. It then builds the app and adds a Start menu entry. Use `install.ps1 -Release` to install the latest prebuilt release instead.
 
-On first launch CVEDeck downloads everything: roughly 1 GB of feeds and 20–40 minutes, depending on your connection. Later syncs are incremental (HTTP caching, seconds to minutes) and run automatically every 12 hours by default.
+On first launch CVEDeck downloads everything: roughly 1 GB of feeds and 20–40 minutes, depending on your connection. Later syncs are incremental (HTTP caching, seconds to minutes); the app checks at launch and syncs automatically when the data is older than 12 hours by default.
 
 ```bash
 cvedeck --sync          # headless sync (cron/systemd friendly)
@@ -77,6 +77,34 @@ cvedeck --sync --full   # re-import the full NVD history
 cvedeck --reindex       # rebuild categories, titles and search index
 cvedeck --versions php php 8.1.2   # vulnerabilities affecting one version, in the terminal
 ```
+
+## Update strategy
+
+### When a sync runs
+
+- **Automatic (launch check):** a few seconds after the app starts, it compares the newer of `last_sync` / `last_sync_start` with `auto_sync_hours` (default **12 hours**; Settings → Sync offers 0 = manual only, 3, 6, 12, 24, 72 or 168 hours). If the data is stale, a normal background sync is started. There is no periodic timer while the app is running.
+- **Interrupted runs count:** `last_sync_start` is recorded before any work begins, so a cancelled or crashed sync does not trigger another full attempt on every launch.
+- **Manual:** the Sync button (bottom bar / top bar / Settings) runs a normal sync; **Full rebuild** (or `cvedeck --sync --full`) forces everything to be re-downloaded.
+- **Headless:** `cvedeck --sync` is meant for cron/systemd; `--full` forces a full rebuild and `--reindex` rebuilds derived indexes only.
+
+### Incremental by default
+
+- **NVD incremental sync uses the NVD API 2.0:** regular syncs query `https://services.nvd.nist.gov/rest/json/cves/2.0` by `lastModStartDate` / `lastModEndDate` (windows of up to 120 days, paginated 2000 at a time) so newly published or updated CVEs are picked up without waiting for the static feed files. The last successful watermark is stored in the `nvd_api_last` setting (on first run after upgrading it starts from the newest NVD `modified` timestamp already in the database). Rate limits: 5 requests / 30 s without a key, 50 / 30 s with a free NVD API key (Settings → NVD API key, optional).
+- **Full corpus load still uses bulk feeds:** first run, `nvd_full_done` reset, or `--full` / **Full rebuild** stream the official yearly `nvdcve-2.0-YYYY.json.gz` + `modified` feeds (tracked by `nvd_full_done`), which is much cheaper for ~400k CVEs. A normal sync automatically switches to full if the NVD corpus is missing or has fewer than 1000 rows.
+- **HTTP caching per feed:** each feed source is cached by URL in the app data directory. Requests send `If-None-Match` / `If-Modified-Since`; an HTTP 304 (or unchanged ETag) skips the download and parse entirely. Failed downloads retry up to 4 times with backoff, downloads go to a `.part` file and are renamed atomically, and stale `.part` files are cleaned on the next start.
+- **Sources are independent:** NVD (API 2.0 incremental + yearly feeds for full loads), OSV (one archive per ecosystem, only changed package rows are upserted and removed rows deleted), EPSS (daily), CISA KEV, Exploit-DB, Metasploit, Nuclei, PoC-in-GitHub, MITRE CWE/CAPEC, ATT&CK and Vulhub each update on their own schedule/cache state.
+- **Indexing is incremental:** database triggers mark upserted rows in `vuln_dirty` / `vuln_signal` / `vuln_counts`; the finalize step re-classifies, re-counts and updates full-text search only for those rows. If nothing is dirty and the CPE signature is unchanged, the indexing step is skipped as "up to date". A full index rebuild happens only with `cvedeck --reindex` (or when forced / the CPE signature changes).
+- **AI write-ups** (optional, requires an API key): after a sync, new KEV entries and fresh critical/exploited CVEs are queued for automatic write-ups.
+
+### Partial failures
+
+- A failing source does not roll back or block the others: the error is recorded in the sync warnings, `last_sync` still advances, and the library shows the latest data from the sources that succeeded.
+- A sync that finished with warnings is reported as "Sync finished with warnings" with the error details; the warning icon's tooltip also lists them. Only a sync with no errors shows "Library up to date".
+- The warning state is kept in memory only, so it resets when the app is restarted.
+
+### Application updates
+
+- CVEDeck has no built-in auto-updater; update the application binary manually (download a release or rebuild from source as described under Install). Data sync is independent of app updates.
 
 ## Ask CVEDeck (Claude)
 

@@ -268,7 +268,7 @@ pub fn init(conn: &Connection) -> Result<()> {
     // statement that fired them. An `INSERT ... ON CONFLICT DO UPDATE` (the
     // upsert path used by every feed) aborts a trigger's `INSERT OR IGNORE`,
     // which is why the markers use `WHERE NOT EXISTS` instead.
-    if get_setting(conn, "index:triggers_v") != "4" {
+    if get_setting(conn, "index:triggers_v") != "5" {
         conn.execute_batch(
             "
         DROP TRIGGER IF EXISTS vulns_dirty_ai;
@@ -302,7 +302,7 @@ pub fn init(conn: &Connection) -> Result<()> {
           OR old.kev IS NOT new.kev
           OR old.kev_name IS NOT new.kev_name
         BEGIN
-            INSERT INTO vulns_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
+            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
         END;
         CREATE TRIGGER vulns_signal_au AFTER UPDATE OF
             epss, epss_pct, cvss, kev, kev_ransomware, published
@@ -341,7 +341,7 @@ pub fn init(conn: &Connection) -> Result<()> {
         END;
         ",
         )?;
-        let _ = set_setting(conn, "index:triggers_v", "4");
+        let _ = set_setting(conn, "index:triggers_v", "5");
     }
     // One-time bookkeeping for databases indexed by an older build.
     if get_setting(conn, "index:seeded") != "1" {
