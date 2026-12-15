@@ -1,0 +1,188 @@
+diff --git a/src-tauri/src/db.rs b/src-tauri/src/db.rs
+--- a/src-tauri/src/db.rs
++++ b/src-tauri/src/db.rs
+@@ -248,6 +248,17 @@
+             content='vulns', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+         );
+         "#,
++    )?;
++    // Tiny partial indexes for the Home shelves: each contains only the rows
++    // that satisfy the predicate, so "latest PoC / Metasploit / nuclei /
++    // ransomware" stops after ~24 entries instead of filtering the full
++    // published/kev indexes. Created once; partial index maintenance is O(changed
++    // rows) and stays proportional during incremental syncs.
++    conn.execute_batch(
++        "CREATE INDEX IF NOT EXISTS ix_v_poc_pub   ON vulns(published DESC) WHERE n_poc > 0;
++         CREATE INDEX IF NOT EXISTS ix_v_msf_pub   ON vulns(published DESC) WHERE n_msf > 0;
++         CREATE INDEX IF NOT EXISTS ix_v_nuclei_pub ON vulns(published DESC) WHERE n_nuclei > 0;
++         CREATE INDEX IF NOT EXISTS ix_v_ransom_kev ON vulns(kev_added DESC) WHERE kev_ransomware = 'Known';",
+     )?;
+     // Incremental indexing bookkeeping: side tables collect the rows whose
+     // inputs changed, and triggers keep the FTS5 index in sync row by row, so a
+@@ -624,11 +635,16 @@
+     extra: &[String],
+ ) -> String {
+     let mut w: Vec<String> = extra.to_vec();
+-    let mut join = String::new();
+-    if let Some(c) = f.category.as_ref().filter(|c| !c.is_empty()) {
+-        join = "JOIN vuln_cats vc ON vc.vuln_id = v.id".into();
++    if let Some(c) = f.category.as_ref().filter(|c| !c.is_empty()) {
++        // EXISTS instead of JOIN: the planner can walk `ix_v_heat` and probe
++        // the category membership by primary key, stopping at the LIMIT. A
++        // JOIN had to materialise + sort the whole category (178k rows for
++        // "web") before returning the hottest 24.
+         args.push(Box::new(c.clone()));
+-        w.push(format!("vc.slug = ?{}", args.len()));
++        w.push(format!(
++            "EXISTS (SELECT 1 FROM vuln_cats vc WHERE vc.slug = ?{} AND vc.vuln_id = v.id)",
++            args.len()
++        ));
+     }
+     let sev: Vec<String> = f
+         .severity
+@@ -666,9 +682,9 @@
+         w.push(format!("v.epss >= ?{}", args.len()));
+     }
+     if w.is_empty() {
+-        join
++        String::new()
+     } else {
+-        format!("{join} WHERE {}", w.join(" AND "))
++        format!("WHERE {}", w.join(" AND "))
+     }
+ }
+ 
+@@ -1077,24 +1093,49 @@
+     let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
+     let page_count = one("PRAGMA page_count");
+     let page_size = one("PRAGMA page_size");
++    // One pass over `vulns` instead of eight separate COUNT(*) scans.
++    let (total, kev, with_exploit, msf, nuclei, poc, edb, critical, newest): (i64, i64, i64, i64, i64, i64, i64, i64, String) = conn
++        .query_row(
++            "SELECT COUNT(*),
++                    COALESCE(SUM(kev = 1), 0),
++                    COALESCE(SUM(n_edb + n_msf + n_nuclei + n_poc > 0), 0),
++                    COALESCE(SUM(n_msf > 0), 0),
++                    COALESCE(SUM(n_nuclei > 0), 0),
++                    COALESCE(SUM(n_poc > 0), 0),
++                    COALESCE(SUM(n_edb > 0), 0),
++                    COALESCE(SUM(severity = 'CRITICAL'), 0),
++                    COALESCE(MAX(published), '')
++             FROM vulns",
++            [],
++            |r| {
++                Ok((
++                    r.get(0)?,
++                    r.get(1)?,
++                    r.get(2)?,
++                    r.get(3)?,
++                    r.get(4)?,
++                    r.get(5)?,
++                    r.get(6)?,
++                    r.get(7)?,
++                    r.get(8)?,
++                ))
++            },
++        )
++        .unwrap_or_default();
+     Ok(Stats {
+-        total: one("SELECT COUNT(*) FROM vulns"),
+-        kev: one("SELECT COUNT(*) FROM vulns WHERE kev = 1"),
+-        with_exploit: one("SELECT COUNT(*) FROM vulns WHERE n_edb + n_msf + n_nuclei + n_poc > 0"),
+-        msf: one("SELECT COUNT(*) FROM vulns WHERE n_msf > 0"),
+-        nuclei: one("SELECT COUNT(*) FROM vulns WHERE n_nuclei > 0"),
+-        poc: one("SELECT COUNT(*) FROM vulns WHERE n_poc > 0"),
+-        edb: one("SELECT COUNT(*) FROM vulns WHERE n_edb > 0"),
+-        critical: one("SELECT COUNT(*) FROM vulns WHERE severity = 'CRITICAL'"),
++        total,
++        kev,
++        with_exploit,
++        msf,
++        nuclei,
++        poc,
++        edb,
++        critical,
+         packages: one("SELECT COUNT(*) FROM packages"),
+         cwe: one("SELECT COUNT(*) FROM cwe"),
+         capec: one("SELECT COUNT(*) FROM capec"),
+         last_sync: get_setting(conn, "last_sync"),
+-        newest: conn
+-            .query_row("SELECT MAX(published) FROM vulns", [], |r| r.get::<_, Option<String>>(0))
+-            .ok()
+-            .flatten()
+-            .unwrap_or_default(),
++        newest,
+         db_bytes: page_count * page_size,
+     })
+ }
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -181,7 +181,8 @@
+             c.tagline,
+             "category",
+             json!({"category": slug, "sort": "heat"}),
+-            "JOIN vuln_cats vc ON vc.vuln_id = v.id WHERE vc.slug = ?1 AND v.published >= date('now','-3 year')
++            "WHERE EXISTS (SELECT 1 FROM vuln_cats vc WHERE vc.slug = ?1 AND vc.vuln_id = v.id)
++             AND v.published >= date('now','-3 year')
+              ORDER BY v.heat DESC LIMIT ?2",
+             &[slug, &lim],
+         ));
+@@ -212,19 +213,36 @@
+     let Some(c) = taxonomy::categories().iter().find(|c| c.slug == slug) else {
+         return Err(format!("Unknown category {slug}"));
+     };
+-    let one = |sql: &str| -> i64 { conn.query_row(sql, [&slug], |r| r.get(0)).unwrap_or(0) };
+-    let base = "FROM vuln_cats vc JOIN vulns v ON v.id = vc.vuln_id WHERE vc.slug = ?1";
+-    let stats = json!({
+-        "total": one(&format!("SELECT COUNT(*) {base}")),
+-        "kev": one(&format!("SELECT COUNT(*) {base} AND v.kev = 1")),
+-        "exploits": one(&format!("SELECT COUNT(*) {base} AND v.n_edb + v.n_msf + v.n_nuclei + v.n_poc > 0")),
+-        "critical": one(&format!("SELECT COUNT(*) {base} AND v.severity = 'CRITICAL'")),
+-        "msf": one(&format!("SELECT COUNT(*) {base} AND v.n_msf > 0")),
+-        "this_year": one(&format!("SELECT COUNT(*) {base} AND v.published >= strftime('%Y-01-01','now')")),
+-    });
++    // One pass over the category's rows for all six counters; six separate
++    // COUNT queries each scanned the whole category (178k rows for "web").
++    let stats = conn
++        .query_row(
++            "SELECT COUNT(*),
++                    COALESCE(SUM(v.kev = 1), 0),
++                    COALESCE(SUM(v.n_edb + v.n_msf + v.n_nuclei + v.n_poc > 0), 0),
++                    COALESCE(SUM(v.severity = 'CRITICAL'), 0),
++                    COALESCE(SUM(v.n_msf > 0), 0),
++                    COALESCE(SUM(v.published >= strftime('%Y-01-01','now')), 0)
++             FROM vuln_cats vc JOIN vulns v ON v.id = vc.vuln_id WHERE vc.slug = ?1",
++            [&slug],
++            |r| {
++                Ok(json!({
++                    "total": r.get::<_, i64>(0)?,
++                    "kev": r.get::<_, i64>(1)?,
++                    "exploits": r.get::<_, i64>(2)?,
++                    "critical": r.get::<_, i64>(3)?,
++                    "msf": r.get::<_, i64>(4)?,
++                    "this_year": r.get::<_, i64>(5)?,
++                }))
++            },
++        )
++        .unwrap_or_else(|_| json!({ "total": 0, "kev": 0, "exploits": 0, "critical": 0, "msf": 0, "this_year": 0 }));
+     let mut st = conn
+         .prepare(&format!(
+-            "SELECT v.vendor, v.product, COUNT(*) n {base} AND v.product <> '' GROUP BY v.vendor, v.product ORDER BY n DESC LIMIT 12"
++            "SELECT v.vendor, v.product, COUNT(*) n
++             FROM vuln_cats vc JOIN vulns v ON v.id = vc.vuln_id
++             WHERE vc.slug = ?1 AND v.product <> ''
++             GROUP BY v.vendor, v.product ORDER BY n DESC LIMIT 12"
+         ))
+         .map_err(err)?;
+     let products: Vec<Value> = st
+@@ -236,7 +254,8 @@
+         .collect();
+     let featured = db::cards(
+         &conn,
+-        "JOIN vuln_cats vc ON vc.vuln_id = v.id WHERE vc.slug = ?1 ORDER BY v.heat DESC LIMIT 12",
++        "WHERE EXISTS (SELECT 1 FROM vuln_cats vc WHERE vc.slug = ?1 AND vc.vuln_id = v.id)
++         ORDER BY v.heat DESC LIMIT 12",
+         &[&slug],
+     )
+     .map_err(err)?;

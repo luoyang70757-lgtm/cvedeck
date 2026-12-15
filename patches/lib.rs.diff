@@ -1,0 +1,56 @@
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 48600eb..be00ed1 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -549,6 +549,11 @@ fn start_sync(app: &tauri::AppHandle, full: bool) -> Res<()> {
+                 let _ = app2.emit("sync", s);
+             };
+             if let Err(e) = sync::run(&db_path, &cache, opts, &shared, &cancel, &emit) {
++                // A run that died early (no network, killed feed) must not look like an
++                // attempt, otherwise the stale check would skip retrying for `auto_sync_hours`.
++                if let Ok(c) = crate::db::open(&db_path) {
++                    let _ = c.execute("DELETE FROM settings WHERE key = 'last_sync_start'", []);
++                }
+                 let mut s = shared.lock().unwrap();
+                 s.running = false;
+                 s.errors.push(e.to_string());
+@@ -787,7 +792,7 @@ pub fn run() {
+     if args.iter().any(|a| a == "--reindex") {
+         let c = db::open(&data_dir().join("cvedeck.db")).expect("open db");
+         let p = |s: &str, d: &str, f: f64| eprintln!("{s} {d} {:.0}%", f * 100.0);
+-        sync::finalize(&c, &p).expect("reindex");
++        sync::reindex(&c, &p).expect("reindex");
+         return;
+     }
+ 
+@@ -797,8 +802,14 @@ pub fn run() {
+             std::fs::create_dir_all(&dir)?;
+             let db_path = dir.join("cvedeck.db");
+             let conn = db::open(&db_path)?;
+-            let last_sync = db::get_setting(&conn, "last_sync");
+             let hours: i64 = db::get_setting(&conn, "auto_sync_hours").parse().unwrap_or(12);
++            // A sync records `last_sync_start` before it begins, so an interrupted
++            // run still counts: the app will not restart a full reindex at every
++            // launch just because the previous attempt was killed half-way.
++            let last = ["last_sync", "last_sync_start"]
++                .iter()
++                .filter_map(|k| chrono::DateTime::parse_from_rfc3339(&db::get_setting(&conn, k)).ok())
++                .max();
+             app.manage(AppState {
+                 db: Mutex::new(conn),
+                 db_path,
+@@ -808,9 +819,13 @@ pub fn run() {
+                 home_cache: Mutex::new(None),
+             });
+             // Background auto-sync: first run, or when the data is stale.
+-            let stale = chrono::DateTime::parse_from_rfc3339(&last_sync)
++            let stale = last
+                 .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() >= hours)
+                 .unwrap_or(true);
++            eprintln!(
++                "cvedeck: auto_sync_hours={hours} last={:?} stale={stale}",
++                last.map(|t| t.to_string())
++            );
+             if hours > 0 && stale {
+                 let h = app.handle().clone();
+                 std::thread::spawn(move || {

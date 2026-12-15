@@ -1,0 +1,460 @@
+diff --git a/src-tauri/src/db.rs b/src-tauri/src/db.rs
+index 9d34ed0..c37ec07 100644
+--- a/src-tauri/src/db.rs
++++ b/src-tauri/src/db.rs
+@@ -268,7 +268,7 @@ pub fn init(conn: &Connection) -> Result<()> {
+     // statement that fired them. An `INSERT ... ON CONFLICT DO UPDATE` (the
+     // upsert path used by every feed) aborts a trigger's `INSERT OR IGNORE`,
+     // which is why the markers use `WHERE NOT EXISTS` instead.
+-    if get_setting(conn, "index:triggers_v") != "3" {
++    if get_setting(conn, "index:triggers_v") != "4" {
+         conn.execute_batch(
+             "
+         DROP TRIGGER IF EXISTS vulns_dirty_ai;
+@@ -290,12 +290,30 @@ pub fn init(conn: &Connection) -> Result<()> {
+         END;
+         CREATE TRIGGER vulns_dirty_au AFTER UPDATE OF
+             description, modified, cwes, cpes, vendor, product, aliases, alt_title, kev, kev_name
+-        ON vulns BEGIN
+-            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
++        ON vulns
++        WHEN old.description IS NOT new.description
++          OR old.modified IS NOT new.modified
++          OR old.cwes IS NOT new.cwes
++          OR old.cpes IS NOT new.cpes
++          OR old.vendor IS NOT new.vendor
++          OR old.product IS NOT new.product
++          OR old.aliases IS NOT new.aliases
++          OR old.alt_title IS NOT new.alt_title
++          OR old.kev IS NOT new.kev
++          OR old.kev_name IS NOT new.kev_name
++        BEGIN
++            INSERT INTO vulns_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
+         END;
+         CREATE TRIGGER vulns_signal_au AFTER UPDATE OF
+             epss, epss_pct, cvss, kev, kev_ransomware, published
+-        ON vulns BEGIN
++        ON vulns
++        WHEN old.epss IS NOT new.epss
++          OR old.epss_pct IS NOT new.epss_pct
++          OR old.cvss IS NOT new.cvss
++          OR old.kev IS NOT new.kev
++          OR old.kev_ransomware IS NOT new.kev_ransomware
++          OR old.published IS NOT new.published
++        BEGIN
+             INSERT INTO vuln_signal(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_signal WHERE id = new.id);
+         END;
+         CREATE TRIGGER exploits_dirty_ai AFTER INSERT ON exploits BEGIN
+@@ -323,7 +341,7 @@ pub fn init(conn: &Connection) -> Result<()> {
+         END;
+         ",
+         )?;
+-        let _ = set_setting(conn, "index:triggers_v", "3");
++        let _ = set_setting(conn, "index:triggers_v", "4");
+     }
+     // One-time bookkeeping for databases indexed by an older build.
+     if get_setting(conn, "index:seeded") != "1" {
+diff --git a/src-tauri/src/feeds/epss.rs b/src-tauri/src/feeds/epss.rs
+index 5bb1797..dcc56b8 100644
+--- a/src-tauri/src/feeds/epss.rs
++++ b/src-tauri/src/feeds/epss.rs
+@@ -17,7 +17,7 @@ pub fn sync(ctx: &Ctx) -> Result<usize> {
+     let mut b = Batch::begin(ctx.conn, 20000)?;
+     let mut st = ctx
+         .conn
+-        .prepare_cached("UPDATE vulns SET epss = ?2, epss_pct = ?3 WHERE id = ?1")?;
++        .prepare_cached("UPDATE vulns SET epss = ?2, epss_pct = ?3 WHERE id = ?1 AND (epss IS NOT ?2 OR epss_pct IS NOT ?3)")?;
+     let mut n = 0;
+     for line in r.lines() {
+         let line = line?;
+diff --git a/src-tauri/src/feeds/mod.rs b/src-tauri/src/feeds/mod.rs
+index bf35177..ca35ccb 100644
+--- a/src-tauri/src/feeds/mod.rs
++++ b/src-tauri/src/feeds/mod.rs
+@@ -131,6 +131,7 @@ impl<'a> Ctx<'a> {
+                     return Ok(Some(path));
+                 }
+                 Err(e) => {
++                    let _ = std::fs::remove_file(path.with_extension("part"));
+                     last_err = e.to_string();
+                     if last_err == "cancelled" {
+                         return Err(e);
+@@ -158,6 +159,10 @@ impl<'a> Ctx<'a> {
+             }
+         });
+     }
++
++    pub fn discard_meta(&self) {
++        PENDING.with(|p| p.borrow_mut().clear());
++    }
+ }
+ 
+ thread_local! {
+diff --git a/src-tauri/src/feeds/osv.rs b/src-tauri/src/feeds/osv.rs
+index 8d679f7..addbd07 100644
+--- a/src-tauri/src/feeds/osv.rs
++++ b/src-tauri/src/feeds/osv.rs
+@@ -7,15 +7,19 @@ use super::{Batch, Ctx};
+ use crate::db::{self, VulnIn};
+ use anyhow::Result;
+ use serde_json::{json, Value};
++use std::collections::{HashMap, HashSet};
+ use std::io::Read;
+ 
++type PkgKey = (String, String, String, String);
++
+ pub const ECOSYSTEMS: &[&str] = &[
+     "PyPI", "npm", "Maven", "Go", "crates.io", "NuGet", "Packagist", "RubyGems", "Pub", "Hex",
+     "Hackage", "CRAN", "SwiftURL", "GitHub Actions", "Julia", "opam", "VSCode",
+ ];
+ 
+-pub fn sync(ctx: &Ctx, ecosystems: &[String]) -> Result<usize> {
++pub fn sync(ctx: &Ctx, ecosystems: &[String]) -> Result<(usize, Vec<String>)> {
+     let mut total = 0;
++    let mut errs: Vec<String> = Vec::new();
+     let n = ecosystems.len().max(1) as f64;
+     for (i, eco) in ecosystems.iter().enumerate() {
+         if ctx.cancelled() {
+@@ -26,29 +30,65 @@ pub fn sync(ctx: &Ctx, ecosystems: &[String]) -> Result<usize> {
+             eco.replace(' ', "%20")
+         );
+         ctx.report("OSV / GitHub Advisories", eco, i as f64 / n);
+-        let Some(path) = ctx.fetch(&url, "OSV / GitHub Advisories", eco)? else {
+-            continue;
+-        };
+-        total += import_zip(ctx, &path, eco)?;
+-        ctx.commit_meta();
++        match ctx.fetch(&url, "OSV / GitHub Advisories", eco) {
++            Ok(Some(path)) => match import_zip(ctx, &path, eco) {
++                Ok(n_eco) => {
++                    total += n_eco;
++                    ctx.commit_meta();
++                }
++                Err(e) => {
++                    ctx.discard_meta();
++                    let _ = ctx.conn.execute_batch("ROLLBACK;");
++                    if ctx.cancelled() {
++                        break;
++                    }
++                    errs.push(format!("{eco}: {e}"));
++                }
++            },
++            Ok(None) => continue,
++            Err(e) => {
++                ctx.discard_meta();
++                if ctx.cancelled() {
++                    break;
++                }
++                errs.push(format!("{eco}: {e}"));
++            }
++        }
+     }
+     ctx.report("OSV / GitHub Advisories", &format!("{total} package advisories"), 1.0);
+-    Ok(total)
++    Ok((total, errs))
+ }
+ 
+ fn import_zip(ctx: &Ctx, path: &std::path::Path, eco: &str) -> Result<usize> {
+     let f = std::fs::File::open(path)?;
+     let mut z = zip::ZipArchive::new(std::io::BufReader::new(f))?;
+-    // Re-import this ecosystem's package rows from scratch.
+-    ctx.conn.execute(
+-        "DELETE FROM packages WHERE ecosystem = ?1",
+-        [eco],
+-    )?;
++    let mut existing: HashMap<PkgKey, (String, String)> = HashMap::new();
++    {
++        let mut st = ctx.conn.prepare(
++            "SELECT vuln_id, ecosystem, name, advisory, introduced, fixed
++             FROM packages
++             WHERE ecosystem = ?1 OR ecosystem LIKE ?2",
++        )?;
++        let like = format!("{eco}:%");
++        let mut rows = st.query(rusqlite::params![eco, like])?;
++        while let Some(r) = rows.next()? {
++            existing.insert(
++                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?),
++                (r.get(4)?, r.get(5)?),
++            );
++        }
++    }
++    let mut seen: HashSet<PkgKey> = HashSet::with_capacity(existing.len());
+     let mut b = Batch::begin(ctx.conn, 3000)?;
+     let mut n = 0;
+     let len = z.len();
+     let mut buf = String::new();
+     for i in 0..len {
++        if ctx.cancelled() {
++            drop(b);
++            let _ = ctx.conn.execute_batch("ROLLBACK;");
++            return Err(anyhow::anyhow!("cancelled"));
++        }
+         let mut e = match z.by_index(i) {
+             Ok(e) => e,
+             Err(_) => continue,
+@@ -66,17 +106,42 @@ fn import_zip(ctx: &Ctx, path: &std::path::Path, eco: &str) -> Result<usize> {
+         if v["withdrawn"].is_string() {
+             continue;
+         }
+-        n += import_entry(ctx, &v, eco)?;
++        n += import_entry(ctx, &v, eco, &existing, &mut seen)?;
+         b.tick()?;
+         if i % 2000 == 0 {
+             ctx.report("OSV / GitHub Advisories", &format!("{eco} — {i}/{len}"), -1.0);
+         }
+     }
++    {
++        let mut del = ctx.conn.prepare_cached(
++            "DELETE FROM packages WHERE vuln_id = ?1 AND ecosystem = ?2 AND name = ?3 AND advisory = ?4",
++        )?;
++        let mut mark_dirty = ctx.conn.prepare_cached(
++            "INSERT INTO vuln_dirty(id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = ?1)",
++        )?;
++        let mut mark_counts = ctx.conn.prepare_cached(
++            "INSERT INTO vuln_counts(id) SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = ?1)",
++        )?;
++        for k in existing.keys() {
++            if !seen.contains(k) {
++                del.execute(rusqlite::params![k.0, k.1, k.2, k.3])?;
++                mark_dirty.execute(rusqlite::params![k.0])?;
++                mark_counts.execute(rusqlite::params![k.0])?;
++                b.tick()?;
++            }
++        }
++    }
+     b.commit()?;
+     Ok(n)
+ }
+ 
+-fn import_entry(ctx: &Ctx, v: &Value, eco: &str) -> Result<usize> {
++fn import_entry(
++    ctx: &Ctx,
++    v: &Value,
++    eco: &str,
++    existing: &HashMap<PkgKey, (String, String)>,
++    seen: &mut HashSet<PkgKey>,
++) -> Result<usize> {
+     let osv_id = v["id"].as_str().unwrap_or("").to_string();
+     let aliases: Vec<String> = v["aliases"]
+         .as_array()
+@@ -245,7 +310,15 @@ fn import_entry(ctx: &Ctx, v: &Value, eco: &str) -> Result<usize> {
+             db::upsert_vuln(ctx.conn, &vin)?;
+         }
+         for (pe, pn, intro, fixed) in &pkgs {
+-            db::upsert_package(ctx.conn, id, pe, pn, intro, fixed, &osv_id)?;
++            let key: PkgKey = (id.clone(), pe.clone(), pn.clone(), osv_id.clone());
++            let first_seen = seen.insert(key.clone());
++            let unchanged = first_seen
++                && existing
++                    .get(&key)
++                    .is_some_and(|(oi, of)| oi == intro && of == fixed);
++            if !unchanged {
++                db::upsert_package(ctx.conn, id, pe, pn, intro, fixed, &osv_id)?;
++            }
+             written += 1;
+         }
+     }
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index f560fb4..c49420b 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -592,6 +592,9 @@ fn start_sync(app: &tauri::AppHandle, full: bool) -> Res<()> {
+                 if let Ok(mut h) = st.home_cache.lock() {
+                     *h = None;
+                 }
++                if let Ok(c) = st.db.lock() {
++                    let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
++                }
+             }
+             let _ = app2.emit("sync-done", ());
+         })
+@@ -825,6 +828,7 @@ pub fn run() {
+         let c = db::open(&data_dir().join("cvedeck.db")).expect("open db");
+         let p = |s: &str, d: &str, f: f64| eprintln!("{s} {d} {:.0}%", f * 100.0);
+         sync::reindex(&c, &p).expect("reindex");
++        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+         return;
+     }
+ 
+diff --git a/src-tauri/src/sync.rs b/src-tauri/src/sync.rs
+index 79806fc..9a0500a 100644
+--- a/src-tauri/src/sync.rs
++++ b/src-tauri/src/sync.rs
+@@ -67,6 +67,15 @@ pub fn run(
+     emit: &(dyn Fn(&Status) + Send + Sync),
+ ) -> Result<()> {
+     std::fs::create_dir_all(cache)?;
++    // Clean up stale partial downloads left by interrupted runs.
++    if let Ok(entries) = std::fs::read_dir(cache) {
++        for entry in entries.flatten() {
++            let p = entry.path();
++            if p.extension().and_then(|e| e.to_str()) == Some("part") {
++                let _ = std::fs::remove_file(&p);
++            }
++        }
++    }
+     let conn = db::open(db_path)?;
+     if opts.force {
+         db::clear_feed_meta(&conn)?;
+@@ -168,7 +177,14 @@ pub fn run(
+     // 9. Packages / advisories.
+     if !ctx.cancelled() && !opts.osv.is_empty() {
+         match feeds::osv::sync(&ctx, &opts.osv) {
+-            Ok(n) => log(format!("OSV / GitHub Advisories: {n} affected-package records")),
++            Ok((n, errs)) => {
++                if n > 0 || errs.is_empty() {
++                    log(format!("OSV / GitHub Advisories: {n} affected-package records"));
++                }
++                for e in errs {
++                    fail("OSV", anyhow::anyhow!(e));
++                }
++            }
+             Err(e) => fail("OSV", e),
+         }
+     }
+@@ -178,21 +194,26 @@ pub fn run(
+             fail("Indexing", e);
+         }
+     }
+-    // 11. AI write-ups for what just landed (only with a configured key).
+-    if !ctx.cancelled() {
+-        match ai_digest(&ctx) {
+-            Ok(0) => {}
+-            Ok(n) => log(format!("AI: {n} new write-ups generated")),
+-            Err(e) => fail("AI write-ups", e),
+-        }
+-    }
+     let _ = db::set_setting(&conn, "last_sync", &db::now());
+     // The Home aggregates are keyed by `last_sync`; every sync changes that
+     // stamp, so the next launch would recompute them on the UI thread. Do it
+-    // here, with the freshly written pages still warm, before announcing done.
++    // here, with the freshly written pages still warm, before AI write-ups
++    // (which can take minutes and do not affect Home/stats aggregates).
+     if !ctx.cancelled() {
+         progress("Indexing", "warming caches", 0.99);
+         crate::precompute_caches(&conn);
++        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
++    }
++    // 11. AI write-ups for what just landed (only with a configured key).
++    if !ctx.cancelled() {
++        match ai_digest(&ctx) {
++            Ok(0) => {}
++            Ok(n) => {
++                log(format!("AI: {n} new write-ups generated"));
++                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
++            }
++            Err(e) => fail("AI write-ups", e),
++        }
+     }
+     let snap = {
+         let mut s = status.lock().unwrap();
+diff --git a/src/js/i18n.js b/src/js/i18n.js
+index caee06d..76cf142 100644
+--- a/src/js/i18n.js
++++ b/src/js/i18n.js
+@@ -11,7 +11,7 @@ const EXTRA = {
+   Done: "完成",
+   Failed: "失败",
+   "Finished with warnings": "完成但有警告",
+-  "AI write-ups": "AI 写up",
++  "AI write-ups": "AI 自动解析",
+   "up to date": "已是最新",
+   "Library up to date": "库已是最新",
+   "Library empty": "库为空",
+@@ -42,7 +42,7 @@ const UI = {
+   "Newest vulnerabilities — hover to pause": "最新漏洞 — 悬停暂停",
+   "Open the best available exploit": "打开最佳可用利用",
+   "Open the hottest one": "打开最热的一个",
+-  "Max write-ups per sync": "每次同步最多写-up 数",
++  "Max write-ups per sync": "每次同步最多生成篇数",
+   "php, mysql, openssl, nginx, exchange…": "php、mysql、openssl、nginx、exchange…",
+   "vulnerability library": "漏洞库", "Local library": "本地库",
+   vulns: "漏洞", exploited: "已被利用", "w/ exploit": "有利用",
+@@ -52,6 +52,7 @@ const UI = {
+   "Ransomware favourites": "勒索软件常客", "Hall of fame": "名人堂", "Fresh proof-of-concepts": "最新 PoC",
+   "Scan it with nuclei": "用 Nuclei 扫描", "Critical this month": "本月严重漏洞", "Trending now": "当前趋势",
+   vulnerabilities: "漏洞", "exploited in the wild": "已被在野利用", "with public exploit": "有公开利用",
++  "Never (manual only)": "从不（仅手动）", "3 hours": "3 小时", "6 hours": "6 小时", "12 hours": "12 小时", "1 day": "1 天", "3 days": "3 天", "7 days": "7 天",
+   categories: "分类", "critical severity": "严重级别", "highest exploit probability": "最高利用概率",
+ };
+ const D = { ...ZH, ...EXTRA, ...UI };
+diff --git a/src/js/main.js b/src/js/main.js
+index bde5058..b70d421 100644
+--- a/src/js/main.js
++++ b/src/js/main.js
+@@ -15,9 +15,9 @@ import { setLang, isZh, localize, startI18n } from "./i18n.js";
+ let themeSig = "";
+ async function applyTheme() {
+   const t = await invoke("desktop_theme").catch(() => null);
+-  if (!t) return;
++  if (!t) return false;
+   const sig = JSON.stringify(t);
+-  if (sig === themeSig) return;
++  if (sig === themeSig) return true;
+   themeSig = sig;
+   const l = t.latto || {};
+   const set = (k, v) => v && document.documentElement.style.setProperty(k, v);
+@@ -38,6 +38,7 @@ async function applyTheme() {
+   set("--red", l.red || t.red);
+   set("--green", l.green || t.green);
+   set("--yellow", l.yellow || t.yellow);
++  return true;
+ }
+ 
+ // ---------------------------------------------------------------- shell
+@@ -113,6 +114,11 @@ async function renderLib() {
+ 
+ // ---------------------------------------------------------------- sync bar
+ let lastStats = null;
++function renderStatsBar() {
++  if (!lastStats || syncRunning) return;
++  $("#b-t").textContent = lastStats.total ? "Library up to date" : "Library empty";
++  $("#b-s").textContent = lastStats.last_sync ? `Last sync ${ago(lastStats.last_sync)} · newest ${lastStats.newest?.slice(0, 10) || "—"}` : "Run the first sync to build your library";
++}
+ async function refreshStats() {
+   lastStats = await invoke("stats").catch(() => null);
+   if (!lastStats) return;
+@@ -121,10 +127,7 @@ async function refreshStats() {
+     <div class="stat"><b>${fmtCompact(lastStats.total)}</b><span>vulns</span></div>
+     <div class="stat"><b style="color:var(--red)">${fmtCompact(lastStats.kev)}</b><span>exploited</span></div>
+     <div class="stat"><b>${fmtCompact(lastStats.with_exploit)}</b><span>w/ exploit</span></div>`);
+-  if (!syncRunning) {
+-    $("#b-t").textContent = lastStats.total ? "Library up to date" : "Library empty";
+-    $("#b-s").textContent = lastStats.last_sync ? `Last sync ${ago(lastStats.last_sync)} · newest ${lastStats.newest?.slice(0, 10) || "—"}` : "Run the first sync to build your library";
+-  }
++  renderStatsBar();
+ }
+ let syncRunning = false;
+ function onSync(s) {
+@@ -159,8 +162,7 @@ function onSync(s) {
+ // ---------------------------------------------------------------- boot
+ async function boot() {
+   await loadSprite();
+-  await applyTheme();
+-  setInterval(applyTheme, 4000);
++  if (await applyTheme()) setInterval(applyTheme, 4000);
+   shell();
+   await loadCategories().catch(() => {});
+   store.settings = await invoke("get_settings").catch(() => null);
+@@ -256,7 +258,7 @@ async function boot() {
+   });
+   onSync(await invoke("sync_status"));
+   await refreshStats();
+-  setInterval(refreshStats, 60000);
++  setInterval(renderStatsBar, 60000);
+ 
+   window.addEventListener("hashchange", render);
+   const start = await invoke("startup_route").catch(() => null);
+diff --git a/src/js/views/settings.js b/src/js/views/settings.js
+index 7378c3f..d2aca23 100644
+--- a/src/js/views/settings.js
++++ b/src/js/views/settings.js
+@@ -18,7 +18,7 @@ export async function settings({ view }) {
+           <div class="field" style="margin-top:14px"><label>Language / 语言</label>
+             <select class="input" id="s-lang"><option value="en" ${s.ui_lang !== "zh" ? "selected" : ""}>English</option><option value="zh" ${s.ui_lang === "zh" ? "selected" : ""}>简体中文</option></select></div>
+           <div class="field" style="margin-top:14px"><label>Automatic sync when the data is older than</label>
+-            <select class="input" id="s-auto">${[[0, "Never (manual only)"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"], [24, "1 day"], [72, "3 days"]].map(([v, l]) => html`<option value="${v}" ${s.auto_sync_hours == v ? "selected" : ""}>${l}</option>`)}</select></div>
++            <select class="input" id="s-auto">${[[0, "Never (manual only)"], [3, "3 hours"], [6, "6 hours"], [12, "12 hours"], [24, "1 day"], [72, "3 days"], [168, "7 days"]].map(([v, l]) => html`<option value="${v}" ${s.auto_sync_hours == v ? "selected" : ""}>${l}</option>`)}</select></div>
+           <div style="display:flex;gap:8px;flex-wrap:wrap">
+             <button class="btn primary" id="s-sync" ${sync.running ? "disabled" : ""}>${icon("lucide:refresh-cw")}Sync now</button>
+             <button class="btn" id="s-full" ${sync.running ? "disabled" : ""}>${icon("lucide:database")}Full rebuild</button>

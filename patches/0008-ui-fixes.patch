@@ -1,0 +1,163 @@
+diff --git a/src/css/app.css b/src/css/app.css
+index 36a7f54..1625e12 100644
+--- a/src/css/app.css
++++ b/src/css/app.css
+@@ -525,6 +525,11 @@ p { margin: 0 0 10px; }
+ .avail div .i { width: 18px; height: 18px; }
+ .avail div.yes .i { color: var(--green); }
+ .avail div b { margin-left: auto; font-family: var(--mono); }
++.avail button { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--hover); font-size: 13px; font-weight: 600; border: 0; color: inherit; text-align: left; font-family: inherit; cursor: pointer; transition: background .15s; }
++.avail button:hover { background: var(--hover-2); }
++.avail button .i { width: 18px; height: 18px; }
++.avail button.yes .i { color: var(--green); }
++.avail button b { margin-left: auto; font-family: var(--mono); }
+ 
+ /* lists */
+ .xl { display: flex; flex-direction: column; gap: 8px; }
+diff --git a/src/js/main.js b/src/js/main.js
+index b70d421..715855c 100644
+--- a/src/js/main.js
++++ b/src/js/main.js
+@@ -114,10 +114,21 @@ async function renderLib() {
+ 
+ // ---------------------------------------------------------------- sync bar
+ let lastStats = null;
++let lastSync = null;
+ function renderStatsBar() {
+   if (!lastStats || syncRunning) return;
++  // A finished sync with warnings keeps its warning text: the exclamation
++  // icon alone next to "Library up to date" is contradictory and hides the cause.
++  const errs = lastSync?.errors || [];
++  if (errs.length) {
++    $("#b-t").textContent = "Sync finished with warnings";
++    $("#b-s").textContent = errs.join(" · ");
++    $("#b-s").title = [...(lastSync.log || []), ...errs].join("\n");
++    return;
++  }
+   $("#b-t").textContent = lastStats.total ? "Library up to date" : "Library empty";
+   $("#b-s").textContent = lastStats.last_sync ? `Last sync ${ago(lastStats.last_sync)} · newest ${lastStats.newest?.slice(0, 10) || "—"}` : "Run the first sync to build your library";
++  $("#b-s").title = "";
+ }
+ async function refreshStats() {
+   lastStats = await invoke("stats").catch(() => null);
+@@ -132,10 +143,12 @@ async function refreshStats() {
+ let syncRunning = false;
+ function onSync(s) {
+   syncRunning = s.running;
++  lastSync = s;
+   document.dispatchEvent(new CustomEvent("sync-status", { detail: s }));
+   const art = $("#b-art");
+   art.classList.toggle("spin", s.running);
+   art.innerHTML = String(icon(s.running ? "lucide:loader-circle" : s.errors?.length ? "lucide:triangle-alert" : "lucide:database"));
++  art.title = !s.running && s.errors?.length ? s.errors.join("\n") : "";
+   const tr = $("#b-tr");
+   if (s.running) {
+     $("#b-t").textContent = `Syncing · ${s.stage}`;
+diff --git a/src/js/views/vuln.js b/src/js/views/vuln.js
+index 6b80152..5fad491 100644
+--- a/src/js/views/vuln.js
++++ b/src/js/views/vuln.js
+@@ -208,7 +208,15 @@ export async function vuln({ view, params, isCurrent }) {
+     const code = e.target.closest("[data-code]"); if (code) return viewCode(code.dataset.code, code.dataset.title || "Source", code.dataset.orig);
+     const mdl = e.target.closest("[data-md]"); if (mdl) return viewMarkdown(mdl.dataset.md, mdl.dataset.title || "Write-up", mdl.dataset.orig);
+     const shot = e.target.closest("[data-shot]"); if (shot) return modal("Screenshot", html`<img src="${shot.dataset.shot}" alt="">`);
+-    const goto = e.target.closest("[data-goto]"); if (goto) return show(goto.dataset.goto);
++    const goto = e.target.closest("[data-goto]");
++    if (goto) {
++      show(goto.dataset.goto);
++      if (goto.dataset.jump) {
++        const el = pane.querySelector(`[data-anchor="${goto.dataset.jump}"]`);
++        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
++      }
++      return;
++    }
+     const vid = e.target.closest("[data-vid]"); if (vid) return go("/v/" + vid.dataset.vid);
+   });
+   $("#v-ask", view).onclick = () => askAbout(`Explain ${c.id} like a CTF write-up: root cause, how to exploit it in a lab with the tools recorded here, and how it is patched.`);
+@@ -242,7 +250,10 @@ export async function vuln({ view, params, isCurrent }) {
+ }
+ 
+ // ---------------------------------------------------------------- tab bodies
+-function avail(label, ic, n) {
++function avail(label, ic, n, jump) {
++  if (n && jump) {
++    return html`<button type="button" class="yes" data-goto="${jump.tab}" data-jump="${jump.anchor}">${icon(ic)}${label}<b>${n}</b></button>`;
++  }
+   return html`<div class="${n ? "yes" : "no"}">${icon(n ? ic : "lucide:minus")}${label}<b>${n || "—"}</b></div>`;
+ }
+ 
+@@ -267,13 +278,13 @@ const TABS = {
+           <h3>${icon("lucide:swords")}Exploitation at a glance<a class="right" href="javascript:void 0" data-goto="exploits" style="color:var(--text-2)">see exploits →</a></h3>
+           <div class="avail">
+             ${avail("Exploited in the wild (CISA KEV)", "lucide:flame", c.kev ? "Yes" : 0)}
+-            ${avail("Metasploit modules", "lucide:crosshair", n("metasploit"))}
+-            ${avail("Exploit-DB exploits", "lucide:bug", n("exploitdb"))}
+-            ${avail("Nuclei templates", "lucide:radar", n("nuclei"))}
+-            ${avail("PoC repos (indexed)", "si:github", n("github"))}
+-            ${avail("GitHub repos (live search)", "lucide:search-code", gh)}
+-            ${avail("Practice lab (Vulhub)", "lucide:container", n("vulhub"))}
+-            ${avail("ATT&CK techniques", "lucide:target", d.attack.length)}
++            ${avail("Metasploit modules", "lucide:crosshair", n("metasploit"), { tab: "exploits", anchor: "g-msf" })}
++            ${avail("Exploit-DB exploits", "lucide:bug", n("exploitdb"), { tab: "exploits", anchor: "g-edb" })}
++            ${avail("Nuclei templates", "lucide:radar", n("nuclei"), { tab: "exploits", anchor: "g-nuclei" })}
++            ${avail("PoC repos (indexed)", "si:github", n("github"), { tab: "exploits", anchor: "g-github" })}
++            ${avail("GitHub repos (live search)", "lucide:search-code", gh, { tab: "exploits", anchor: "g-github" })}
++            ${avail("Practice lab (Vulhub)", "lucide:container", n("vulhub"), { tab: "exploits", anchor: "g-vulhub" })}
++            ${avail("ATT&CK techniques", "lucide:target", d.attack.length, { tab: "explain", anchor: "g-attack" })}
+           </div>
+           ${ssvc ? html`<div class="vector" style="margin-top:12px">
+             ${Object.entries(ssvc).filter(([k2]) => k2 !== "timestamp").map(([k2, val]) => html`<div class="${/active|yes|total/i.test(val) ? "bad" : /poc|partial/i.test(val) ? "mid" : "ok"}"><span>CISA SSVC · ${k2}</span><b>${String(val)}</b></div>`)}
+@@ -361,7 +372,7 @@ const TABS = {
+         ${c.kev ? " It is nevertheless exploited in the wild (CISA KEV) — exploits exist privately." : ""}
+         <div style="margin-top:14px"><button class="btn" data-goto="tools">${icon("lucide:wrench")}Tools to test it yourself</button></div></div>` : ""}
+ 
+-      ${labs.length ? html`<div class="group-h">${icon("lucide:container")}Practice lab — spin it up locally<span class="n">${labs.length}</span></div>
++      ${labs.length ? html`<div class="group-h" data-anchor="g-vulhub">${icon("lucide:container")}Practice lab — spin it up locally<span class="n">${labs.length}</span></div>
+         <div class="xl">${labs.map((e) => html`<div class="x" style="grid-template-columns:42px minmax(0,1fr)">
+           <div class="src">${icon("lucide:container")}</div>
+           <div class="bd"><b>${e.title}</b><div class="m"><span>${icon("lucide:box")}Vulhub · docker compose</span><span class="mono">${e.reference}</span></div>
+@@ -370,7 +381,7 @@ const TABS = {
+             <div class="tags" style="margin-top:10px">${e.raw_url ? html`<button class="btn sm accent" data-md="${e.raw_url}" data-title="${e.title}" data-orig="${e.url}">${icon("lucide:book-open")}Read the lab write-up</button>` : ""}
+               <button class="btn sm" data-u="${e.url}">${icon("si:github")}Lab on GitHub</button></div></div></div>`)}</div>` : ""}
+ 
+-      ${msf.length ? html`<div class="group-h">${icon("lucide:crosshair")}Metasploit modules<span class="n">${msf.length}</span></div>
++      ${msf.length ? html`<div class="group-h" data-anchor="g-msf">${icon("lucide:crosshair")}Metasploit modules<span class="n">${msf.length}</span></div>
+         <div class="xl">${msf.map((e) => html`<div class="x" style="grid-template-columns:42px minmax(0,1fr)">
+           <div class="src">${icon("lucide:crosshair")}</div>
+           <div class="bd"><b>${e.title}</b>
+@@ -388,7 +399,7 @@ const TABS = {
+               <button class="btn sm" data-u="https://www.rapid7.com/db/modules/${e.reference}/">${icon("lucide:book-open")}Rapid7 docs</button></div>
+           </div></div>`)}</div>` : ""}
+ 
+-      ${edb.length ? html`<div class="group-h">${icon("lucide:bug")}Exploit-DB<span class="n">${edb.length}</span></div>
++      ${edb.length ? html`<div class="group-h" data-anchor="g-edb">${icon("lucide:bug")}Exploit-DB<span class="n">${edb.length}</span></div>
+         <div class="xl">${edb.map((e) => html`<div class="x">
+           <div class="src">${icon("lucide:bug")}</div>
+           <div class="bd"><b>${e.title}</b>
+@@ -406,7 +417,7 @@ const TABS = {
+             <button class="btn sm" data-u="${e.url}">${icon("lucide:external-link")}Open</button></div>
+           </div></div>`)}</div>` : ""}
+ 
+-      ${nuc.length ? html`<div class="group-h">${icon("lucide:radar")}Nuclei detection templates<span class="n">${nuc.length}</span></div>
++      ${nuc.length ? html`<div class="group-h" data-anchor="g-nuclei">${icon("lucide:radar")}Nuclei detection templates<span class="n">${nuc.length}</span></div>
+         <div class="xl">${nuc.map((e) => html`<div class="x" style="grid-template-columns:42px minmax(0,1fr)">
+           <div class="src">${icon("lucide:radar")}</div>
+           <div class="bd"><b>${e.title}</b><div class="m"><span class="mono">${e.reference}</span>${e.extra?.severity ? html`<span>${icon("lucide:gauge")}${e.extra.severity}</span>` : ""}</div>
+@@ -415,7 +426,7 @@ const TABS = {
+             <div class="tags" style="margin-top:10px"><button class="btn sm" data-code="${e.raw_url}" data-title="${e.reference}" data-orig="${e.url}">${icon("lucide:code")}View template</button>
+             <button class="btn sm" data-u="${e.url}">${icon("si:github")}GitHub</button></div></div></div>`)}</div>` : ""}
+ 
+-      ${ghLive.length || ghExtra.length ? html`<div class="group-h">${icon("si:github")}Proof-of-concepts & tooling on GitHub<span class="n">${(en?.github?.total ?? 0) || ghIdx.length}</span></div>
++      ${ghLive.length || ghExtra.length ? html`<div class="group-h" data-anchor="g-github">${icon("si:github")}Proof-of-concepts & tooling on GitHub<span class="n">${(en?.github?.total ?? 0) || ghIdx.length}</span></div>
+         <div class="xl">${ghLive.map((r) => html`<div class="x">
+             <div class="src">${r.owner_avatar ? html`<img src="${r.owner_avatar}" alt="" style="width:42px;height:42px;border-radius:10px" onerror="this.remove()">` : icon("si:github")}</div>
+             <div class="bd"><b>${r.name}</b>
+@@ -487,7 +498,7 @@ const TABS = {
+             <div><div class="eyebrow">Illustrative example</div><pre class="code"><code>${p.example}</code></pre></div>
+           </div></div>`;
+       })}
+-      ${d.attack.length ? html`<div class="group-h">${icon("lucide:target")}MITRE ATT&CK — what the attacker does with it<span class="n">${d.attack.length}</span></div>
++      ${d.attack.length ? html`<div class="group-h" data-anchor="g-attack">${icon("lucide:target")}MITRE ATT&CK — what the attacker does with it<span class="n">${d.attack.length}</span></div>
+         <div class="tools" style="margin-bottom:18px">${d.attack.map((t) => html`<div class="tool">
+           <div class="hd"><div class="ti">${icon("lucide:target", "l")}</div><div style="min-width:0"><b><span class="mono">${t.id}</span> ${t.name}</b>
+             <div class="faint" style="font-size:11.5px">${t.domain} · ${(t.tactics || []).map(TACTIC).join(", ")}</div></div>

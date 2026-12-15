@@ -1,0 +1,315 @@
+diff --git a/src-tauri/src/ai.rs b/src-tauri/src/ai.rs
+index 4f0d1b2..55ad25b 100644
+--- a/src-tauri/src/ai.rs
++++ b/src-tauri/src/ai.rs
+@@ -90,6 +90,7 @@ pub async fn explain(
+     match provider {
+         "anthropic" => anthropic(api_key, model, &user).await,
+         "openai" => openai(api_key, model, &user).await,
++        "deepseek" => deepseek(api_key, model, &user).await,
+         "gemini" => gemini(api_key, model, &user).await,
+         other => Err(anyhow!("Unknown AI provider: {other}")),
+     }
+@@ -155,34 +156,68 @@ pub fn text_of(v: &Value) -> String {
+         .unwrap_or_default()
+ }
+ 
+-async fn openai(key: &str, model: &str, user: &str) -> Result<String> {
+-    let model = if model.is_empty() { "gpt-4o-mini" } else { model };
+-    let body = json!({
+-        "model": model,
+-        "messages": [
+-            { "role": "system", "content": SYSTEM_PROMPT },
+-            { "role": "user", "content": user }
+-        ]
+-    });
++pub const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
++pub const DEEPSEEK_CHAT_URL: &str = "https://api.deepseek.com/chat/completions";
++pub const DEFAULT_DEEPSEEK: &str = "deepseek-chat";
++
++/// Chat endpoint and default model for the OpenAI-compatible providers, used
++/// by both the AI write-up and the Ask CVEDeck tool loop.
++pub fn openai_compat_endpoint(provider: &str) -> Option<(&'static str, &'static str)> {
++    match provider {
++        "openai" => Some((OPENAI_CHAT_URL, "gpt-4o-mini")),
++        "deepseek" => Some((DEEPSEEK_CHAT_URL, DEFAULT_DEEPSEEK)),
++        _ => None,
++    }
++}
++
++/// POST an OpenAI-compatible chat completion and return the parsed JSON body.
++pub async fn openai_compat(url: &str, label: &str, key: &str, body: &Value) -> Result<Value> {
+     let resp = client()?
+-        .post("https://api.openai.com/v1/chat/completions")
++        .post(url)
+         .bearer_auth(key)
+-        .json(&body)
++        .json(body)
+         .send()
+         .await?;
+     let status = resp.status();
+     let v: Value = resp.json().await?;
+     if !status.is_success() {
+-        return Err(anyhow!("OpenAI error ({status}): {}", err_msg(&v)));
++        return Err(anyhow!("{label} error ({status}): {}", err_msg(&v)));
+     }
+-    v.get("choices")
+-        .and_then(|c| c.as_array())
+-        .and_then(|a| a.first())
+-        .and_then(|c| c.get("message"))
+-        .and_then(|m| m.get("content"))
+-        .and_then(|t| t.as_str())
++    Ok(v)
++}
++
++/// The assistant text of an OpenAI-compatible response.
++pub fn completion_text(v: &Value) -> Option<String> {
++    v.get("choices")?
++        .as_array()?
++        .first()?
++        .get("message")?
++        .get("content")?
++        .as_str()
+         .map(str::to_string)
+-        .ok_or_else(|| anyhow!("Unexpected OpenAI response"))
++}
++
++fn chat_body(model: &str, user: &str) -> Value {
++    json!({
++        "model": model,
++        "max_tokens": 8192,
++        "messages": [
++            { "role": "system", "content": SYSTEM_PROMPT },
++            { "role": "user", "content": user }
++        ]
++    })
++}
++
++async fn openai(key: &str, model: &str, user: &str) -> Result<String> {
++    let model = if model.is_empty() { "gpt-4o-mini" } else { model };
++    let v = openai_compat(OPENAI_CHAT_URL, "OpenAI", key, &chat_body(model, user)).await?;
++    completion_text(&v).ok_or_else(|| anyhow!("Unexpected OpenAI response"))
++}
++
++async fn deepseek(key: &str, model: &str, user: &str) -> Result<String> {
++    let model = if model.is_empty() { DEFAULT_DEEPSEEK } else { model };
++    let v = openai_compat(DEEPSEEK_CHAT_URL, "DeepSeek", key, &chat_body(model, user)).await?;
++    completion_text(&v).ok_or_else(|| anyhow!("Unexpected DeepSeek response"))
+ }
+ 
+ async fn gemini(key: &str, model: &str, user: &str) -> Result<String> {
+diff --git a/src-tauri/src/chat.rs b/src-tauri/src/chat.rs
+index 86eff08..13e9804 100644
+--- a/src-tauri/src/chat.rs
++++ b/src-tauri/src/chat.rs
+@@ -1,8 +1,9 @@
+-//! "Ask CVEDeck": a chat assistant (Claude) that answers from the local
+-//! library through tools, instead of from memory.
++//! "Ask CVEDeck": a chat assistant that answers from the local library through
++//! tools, instead of from memory. Anthropic uses the Messages API tool loop;
++//! OpenAI and DeepSeek use the OpenAI-compatible function-calling loop.
+ //!
+ //! The frontend sends the visible conversation (user/assistant text turns).
+-//! For the new turn we run a manual tool loop: Claude calls the tools below,
++//! For the new turn we run a manual tool loop: the model calls the tools below,
+ //! we execute them against SQLite and send the results back, until it answers.
+ //! Each tool call is reported to the UI as a "chat-step" event.
+ 
+@@ -148,27 +149,59 @@ fn run_tool(conn: &Connection, name: &str, input: &Value) -> Result<Value> {
+     }
+ }
+ 
++/// OpenAI-style function definitions mirroring `tools()`.
++fn openai_tools() -> Vec<Value> {
++    tools()
++        .into_iter()
++        .map(|t| {
++            json!({
++                "type": "function",
++                "function": {
++                    "name": t["name"].clone(),
++                    "description": t["description"].clone(),
++                    "parameters": t["input_schema"].clone(),
++                }
++            })
++        })
++        .collect()
++}
++
+ /// Run one assistant turn. `history` is [{role, content: string}, ...] ending with the user message.
+ pub async fn turn(db: &Mutex<Connection>, history: Vec<Value>, step: impl Fn(&str, &Value)) -> Result<String> {
+-    let (key, model) = {
++    let (provider, key, model) = {
+         let conn = db.lock().map_err(|_| anyhow!("database busy"))?;
+-        let (provider, key, model) = ai::settings(&conn);
+-        if provider != "anthropic" || key.is_empty() {
+-            return Err(anyhow!("The assistant uses Claude: choose Anthropic and paste an API key in Settings → AI."));
+-        }
+-        (key, model)
++        ai::settings(&conn)
+     };
+-    let tools = tools();
+-    let mut messages: Vec<Value> = history
++    if key.trim().is_empty() {
++        return Err(anyhow!("No API key set. Choose a provider and paste a key in Settings → AI."));
++    }
++    let history: Vec<Value> = history
+         .into_iter()
+         .filter(|m| (m["role"] == "user" || m["role"] == "assistant") && m["content"].as_str().is_some_and(|c| !c.trim().is_empty()))
+         .map(|m| json!({ "role": m["role"], "content": m["content"] }))
+         .collect();
+-    if messages.last().map(|m| m["role"] != "user").unwrap_or(true) {
++    if history.last().map(|m| m["role"] != "user").unwrap_or(true) {
+         return Err(anyhow!("empty question"));
+     }
++    match provider.as_str() {
++        "anthropic" => anthropic_turn(db, &key, &model, history, step).await,
++        "openai" | "deepseek" => openai_turn(db, &provider, &key, &model, history, step).await,
++        other => Err(anyhow!(
++            "Ask CVEDeck supports Anthropic, OpenAI and DeepSeek (current provider: {other}). Change it in Settings → AI."
++        )),
++    }
++}
++
++async fn anthropic_turn(
++    db: &Mutex<Connection>,
++    key: &str,
++    model: &str,
++    mut messages: Vec<Value>,
++    step: impl Fn(&str, &Value),
++) -> Result<String> {
++    let tools = tools();
+     for _ in 0..10 {
+-        let resp = ai::anthropic_call(&key, &model, SYSTEM, &messages, &tools).await?;
++        let resp = ai::anthropic_call(key, model, SYSTEM, &messages, &tools).await?;
+         let content = resp["content"].clone();
+         // Append the full content (thinking + tool_use blocks) unchanged.
+         messages.push(json!({ "role": "assistant", "content": content }));
+@@ -192,3 +225,70 @@ pub async fn turn(db: &Mutex<Connection>, history: Vec<Value>, step: impl Fn(&st
+     }
+     Err(anyhow!("The assistant needed too many lookups; try a narrower question."))
+ }
++
++async fn openai_turn(
++    db: &Mutex<Connection>,
++    provider: &str,
++    key: &str,
++    model: &str,
++    history: Vec<Value>,
++    step: impl Fn(&str, &Value),
++) -> Result<String> {
++    let Some((url, default_model)) = ai::openai_compat_endpoint(provider) else {
++        return Err(anyhow!("No chat endpoint for provider {provider}"));
++    };
++    let label = if provider == "deepseek" { "DeepSeek" } else { "OpenAI" };
++    let model = if model.trim().is_empty() { default_model } else { model.trim() };
++    let tools = openai_tools();
++    let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
++    messages.push(json!({ "role": "system", "content": SYSTEM }));
++    messages.extend(history);
++    for _ in 0..10 {
++        let body = json!({
++            "model": model,
++            "max_tokens": 8192,
++            "messages": messages,
++            "tools": tools,
++        });
++        let v = ai::openai_compat(url, label, key, &body).await?;
++        let msg = v["choices"]
++            .as_array()
++            .and_then(|c| c.first())
++            .and_then(|c| c.get("message"))
++            .cloned()
++            .ok_or_else(|| anyhow!("Unexpected {label} response"))?;
++        let calls: Vec<Value> = msg["tool_calls"].as_array().cloned().unwrap_or_default();
++        if calls.is_empty() {
++            return ai::completion_text(&v)
++                .filter(|s| !s.trim().is_empty())
++                .ok_or_else(|| anyhow!("{label} returned an empty answer"));
++        }
++        let mut assistant = json!({ "role": "assistant", "content": msg["content"].clone(), "tool_calls": calls });
++        if assistant["content"].is_null() {
++            assistant["content"] = json!("");
++        }
++        messages.push(assistant);
++        for call in &calls {
++            let name = call["function"]["name"].as_str().unwrap_or("");
++            let args: Value = call["function"]["arguments"]
++                .as_str()
++                .and_then(|s| serde_json::from_str(s).ok())
++                .unwrap_or_else(|| json!({}));
++            step(name, &args);
++            let out = {
++                let conn = db.lock().map_err(|_| anyhow!("database busy"))?;
++                run_tool(&conn, name, &args)
++            };
++            let content = match out {
++                Ok(v) => v.to_string(),
++                Err(e) => format!("Error: {e}"),
++            };
++            messages.push(json!({
++                "role": "tool",
++                "tool_call_id": call["id"].as_str().unwrap_or(""),
++                "content": content,
++            }));
++        }
++    }
++    Err(anyhow!("The assistant needed too many lookups; try a narrower question."))
++}
+diff --git a/src/js/chat.js b/src/js/chat.js
+index 2c0c9b6..d47ab7b 100644
+--- a/src/js/chat.js
++++ b/src/js/chat.js
+@@ -1,4 +1,4 @@
+-// "Ask CVEDeck": Claude-powered assistant that answers from the local library.
++// "Ask CVEDeck": AI-powered assistant that answers from the local library.
+ 
+ import { html, icon, invoke, listen, $, $$, go, openUrl, parseHash } from "./core.js";
+ 
+@@ -42,7 +42,7 @@ function render() {
+     box.innerHTML = String(html`<div class="ask-empty">
+       <div class="ask-logo">${icon("lucide:sparkles", "l")}</div>
+       <b>Ask anything about vulnerabilities</b>
+-      <p>Answers come from your local library — NVD, KEV, exploits, ATT&CK, labs — looked up live by Claude.</p>
++      <p>Answers come from your local library — NVD, KEV, exploits, ATT&CK, labs — looked up live by your AI provider.</p>
+       <div class="ask-sugg">${suggestions().map((s) => html`<button data-s="${s}">${s}</button>`)}</div></div>`);
+     return;
+   }
+@@ -84,7 +84,7 @@ export function initAsk() {
+   const panel = document.createElement("aside");
+   panel.className = "ask";
+   panel.innerHTML = String(html`
+-    <div class="ask-h">${icon("lucide:sparkles")}<b>Ask CVEDeck</b><span class="faint">Claude</span><span class="grow"></span>
++    <div class="ask-h">${icon("lucide:sparkles")}<b>Ask CVEDeck</b><span class="faint">AI</span><span class="grow"></span>
+       <button class="ibtn" id="ask-new" title="New conversation">${icon("lucide:square-pen")}</button>
+       <button class="ibtn" id="ask-x" title="Close (Ctrl+J)">${icon("lucide:x")}</button></div>
+     <div class="ask-log" id="ask-log"></div>
+diff --git a/src/js/views/settings.js b/src/js/views/settings.js
+index 5a4f475..f0716de 100644
+--- a/src/js/views/settings.js
++++ b/src/js/views/settings.js
+@@ -1,6 +1,6 @@
+ import { html, icon, invoke, $, $$, toast, fmtNum, fmtDate, ago, store, openUrl } from "../core.js";
+ 
+-const PROVIDERS = [["anthropic", "Anthropic (Claude)"], ["openai", "OpenAI"], ["gemini", "Google Gemini"]];
++const PROVIDERS = [["anthropic", "Anthropic (Claude)"], ["openai", "OpenAI"], ["deepseek", "DeepSeek"], ["gemini", "Google Gemini"]];
+ 
+ export async function settings({ view }) {
+   const s = (store.settings = await invoke("get_settings"));
+@@ -32,13 +32,14 @@ export async function settings({ view }) {
+       <div>
+         <div class="box"><h3>${icon("lucide:sparkles")}AI deep dive</h3>
+           <div class="field"><label>Provider</label><select class="input" id="s-prov">${PROVIDERS.map(([v, l]) => html`<option value="${v}" ${s.ai_provider === v ? "selected" : ""}>${l}</option>`)}</select></div>
+-          <div class="field"><label>Model (empty = provider default)</label><input class="input" id="s-model" value="${s.ai_model}" placeholder="claude-opus-5-5"></div>
++          <div class="field"><label>Model (empty = provider default)</label><input class="input" id="s-model" value="${s.ai_model}" placeholder="${s.ai_provider === "deepseek" ? "deepseek-chat" : "claude-opus-5-5"}"></div>
+           <div class="field"><label>API key ${s.ai_key_set ? "— a key is saved" : ""}</label><input class="input" id="s-key" type="password" placeholder="${s.ai_key_set ? "••••••••  (leave empty to keep)" : "paste your key"}"></div>
+           <div class="field"><label>Automatic write-ups after each sync</label>
+             <div style="display:flex;gap:8px"><select class="input" id="s-aiauto" style="flex:1"><option value="1" ${s.ai_auto ? "selected" : ""}>On — new KEV entries and fresh critical / exploited CVEs</option><option value="0" ${!s.ai_auto ? "selected" : ""}>Off</option></select>
+             <input class="input" id="s-aicount" type="number" min="1" max="200" value="${s.ai_auto_count}" style="width:90px" title="Max write-ups per sync"></div></div>
+           <button class="btn primary" id="s-ai-save">${icon("lucide:save")}Save AI settings</button>
+-          <p class="faint" style="font-size:12px;margin-top:10px">The key stays in your local database and is only sent to the provider you choose.</p>
++          <p class="faint" style="font-size:12px;margin-top:10px">The key stays in your local database and is only sent to the provider you choose.
++            Ask CVEDeck needs tool calling: with DeepSeek use <span class="mono">deepseek-chat</span>.</p>
+         </div>
+         <div class="box"><h3>${icon("si:github")}GitHub token (optional)</h3>
+           <p class="desc s">Live PoC search uses GitHub's API: 10 searches/minute without a token, 30 with one. A fine-grained token with no permissions is enough.</p>

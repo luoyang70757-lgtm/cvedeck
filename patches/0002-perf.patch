@@ -1,0 +1,189 @@
+diff --git a/src-tauri/src/db.rs b/src-tauri/src/db.rs
+--- a/src-tauri/src/db.rs
++++ b/src-tauri/src/db.rs
+@@ -20,7 +20,7 @@
+     conn.busy_timeout(std::time::Duration::from_secs(30))?;
+     conn.execute_batch(
+         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;
+-         PRAGMA cache_size=-64000; PRAGMA temp_store=MEMORY;",
++         PRAGMA cache_size=-262144; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY;",
+     )?;
+     init(&conn)?;
+     Ok(conn)
+@@ -1055,7 +1055,7 @@
+     Ok(())
+ }
+ 
+-#[derive(Serialize, Debug, Clone, Default)]
++#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+ pub struct Stats {
+     pub total: i64,
+     pub kev: i64,
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -61,7 +61,7 @@
+     Ok(v)
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn categories(state: State<'_, AppState>) -> Res<Vec<CategoryView>> {
+     let conn = state.db.lock().map_err(err)?;
+     let counts: std::collections::HashMap<String, (i64, i64)> = persisted(&conn, "category_counts", || db::category_counts(&conn))
+@@ -120,7 +120,7 @@
+     "lang-javascript", "lang-java", "lang-go", "lang-rust", "lang-php", "lang-c",
+ ];
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn home(state: State<'_, AppState>) -> Res<Value> {
+     let cached = state.home_cache.lock().map_err(err)?.clone();
+     let conn = state.db.lock().map_err(err)?;
+@@ -186,18 +186,27 @@
+             &[slug, &lim],
+         ));
+     }
+-    let stats = db::stats(&conn)?;
++    let stats = persisted(conn, "stats", || db::stats(conn))?;
+     Ok(json!({ "ticker": ticker, "shelves": shelves, "stats": stats }))
+ }
+ 
+-#[tauri::command]
++/// Recompute the expensive, sync-stable aggregates in the background and store
++/// them under the new `last_sync` stamp, so the first window after a sync
++/// renders from cache instead of paying for it on the UI thread.
++pub(crate) fn precompute_caches(conn: &Connection) {
++    let _ = persisted(conn, "stats", || db::stats(conn));
++    let _ = persisted(conn, "category_counts", || db::category_counts(conn));
++    let _ = persisted(conn, "home", || home_compute(conn));
++}
++
++#[tauri::command(async)]
+ fn list(state: State<'_, AppState>, filters: Filters, offset: i64, limit: i64) -> Res<Value> {
+     let conn = state.db.lock().map_err(err)?;
+     let (rows, total) = db::list(&conn, &filters, offset, limit.clamp(1, 500)).map_err(err)?;
+     Ok(json!({ "rows": rows, "total": total }))
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn category(state: State<'_, AppState>, slug: String) -> Res<Value> {
+     let conn = state.db.lock().map_err(err)?;
+     let Some(c) = taxonomy::categories().iter().find(|c| c.slug == slug) else {
+@@ -235,7 +244,7 @@
+     Ok(json!({ "category": c, "stats": stats, "products": products, "featured": featured, "primer": primer }))
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn search(state: State<'_, AppState>, query: String, filters: Filters, limit: i64) -> Res<Vec<Card>> {
+     let conn = state.db.lock().map_err(err)?;
+     db::search(&conn, &query, &filters, limit.clamp(1, 500)).map_err(err)
+@@ -245,7 +254,7 @@
+ // Products & versions
+ // ---------------------------------------------------------------------------
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn products(state: State<'_, AppState>, query: String, limit: i64) -> Res<Vec<Value>> {
+     let conn = state.db.lock().map_err(err)?;
+     let q = query.trim().to_lowercase().replace(' ', "_");
+@@ -267,7 +276,7 @@
+     Ok(rows.filter_map(|r| r.ok()).collect())
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn product(state: State<'_, AppState>, vendor: String, product: String) -> Res<Value> {
+     let conn = state.db.lock().map_err(err)?;
+     let idx = versions::load(&conn, &vendor, &product).map_err(err)?;
+@@ -292,7 +301,7 @@
+     Ok(json!({ "vendor": vendor, "product": product, "summary": summary, "branches": branches, "hot": hot, "versions": table.len() }))
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn product_version(state: State<'_, AppState>, vendor: String, product: String, version: String, filters: Filters) -> Res<Vec<Card>> {
+     let conn = state.db.lock().map_err(err)?;
+     let idx = versions::load(&conn, &vendor, &product).map_err(err)?;
+@@ -319,7 +328,7 @@
+ // Vulnerability page
+ // ---------------------------------------------------------------------------
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn vuln(state: State<'_, AppState>, id: String) -> Res<Value> {
+     let conn = state.db.lock().map_err(err)?;
+     let Some(full) = db::vuln_full(&conn, &id).map_err(err)? else {
+@@ -488,19 +497,19 @@
+     Ok(text)
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn save_note(state: State<'_, AppState>, id: String, body: String) -> Res<()> {
+     let conn = state.db.lock().map_err(err)?;
+     db::save_note(&conn, &id, &body).map_err(err)
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn toggle_saved(state: State<'_, AppState>, id: String) -> Res<bool> {
+     let conn = state.db.lock().map_err(err)?;
+     db::toggle_saved(&conn, &id).map_err(err)
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn library(state: State<'_, AppState>) -> Res<Value> {
+     let conn = state.db.lock().map_err(err)?;
+     let saved = db::cards(&conn, "JOIN saved s ON s.vuln_id = v.id ORDER BY s.added DESC LIMIT 1000", &[]).map_err(err)?;
+@@ -509,10 +518,10 @@
+     Ok(json!({ "saved": saved, "history": history, "notes": notes }))
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn stats(state: State<'_, AppState>) -> Res<db::Stats> {
+     let conn = state.db.lock().map_err(err)?;
+-    db::stats(&conn).map_err(err)
++    persisted(&conn, "stats", || db::stats(&conn)).map_err(err)
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -606,7 +615,7 @@
+     data_dir: String,
+ }
+ 
+-#[tauri::command]
++#[tauri::command(async)]
+ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
+     let conn = state.db.lock().map_err(err)?;
+     let opts = sync::options_from_settings(&conn, false);
+@@ -673,7 +682,7 @@
+ }
+ 
+ /// Cached AI write-up (auto-generated after syncs or on demand).
+-#[tauri::command]
++#[tauri::command(async)]
+ fn ai_cached(state: State<'_, AppState>, id: String) -> Res<Value> {
+     let conn = state.db.lock().map_err(err)?;
+     Ok(db::enrich_get(&conn, &id, "ai", i64::MAX / 2).unwrap_or(Value::Null))
+diff --git a/src-tauri/src/sync.rs b/src-tauri/src/sync.rs
+--- a/src-tauri/src/sync.rs
++++ b/src-tauri/src/sync.rs
+@@ -187,6 +187,13 @@
+         }
+     }
+     let _ = db::set_setting(&conn, "last_sync", &db::now());
++    // The Home aggregates are keyed by `last_sync`; every sync changes that
++    // stamp, so the next launch would recompute them on the UI thread. Do it
++    // here, with the freshly written pages still warm, before announcing done.
++    if !ctx.cancelled() {
++        progress("Indexing", "warming caches", 0.99);
++        crate::precompute_caches(&conn);
++    }
+     let snap = {
+         let mut s = status.lock().unwrap();
+         s.running = false;

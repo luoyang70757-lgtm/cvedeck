@@ -1,0 +1,99 @@
+diff --git a/src-tauri/src/db.rs b/src-tauri/src/db.rs
+index 89801f5..504eb2e 100644
+--- a/src-tauri/src/db.rs
++++ b/src-tauri/src/db.rs
+@@ -249,6 +249,94 @@ pub fn init(conn: &Connection) -> Result<()> {
+         );
+         "#,
+     )?;
++    // Incremental indexing bookkeeping: side tables collect the rows whose
++    // inputs changed, and triggers keep the FTS5 index in sync row by row, so a
++    // sync no longer rebuilds 400k documents from scratch.
++    //
++    // NOTE: statements inside a trigger inherit the conflict policy of the
++    // statement that fired them. An `INSERT ... ON CONFLICT DO UPDATE` (the
++    // upsert path used by every feed) aborts a trigger's `INSERT OR IGNORE`,
++    // which is why the markers use `WHERE NOT EXISTS` instead.
++    if get_setting(conn, "index:triggers_v") != "3" {
++        conn.execute_batch(
++            "
++        DROP TRIGGER IF EXISTS vulns_dirty_ai;
++        DROP TRIGGER IF EXISTS vulns_dirty_au;
++        DROP TRIGGER IF EXISTS vulns_signal_au;
++        DROP TRIGGER IF EXISTS exploits_dirty_ai;
++        DROP TRIGGER IF EXISTS packages_dirty_ai;
++        DROP TRIGGER IF EXISTS vulns_fts_ai;
++        DROP TRIGGER IF EXISTS vulns_fts_ad;
++        DROP TRIGGER IF EXISTS vulns_fts_au;
++
++        CREATE TABLE IF NOT EXISTS vuln_dirty (id TEXT PRIMARY KEY);
++        CREATE TABLE IF NOT EXISTS vuln_signal (id TEXT PRIMARY KEY);
++        CREATE TABLE IF NOT EXISTS vuln_counts (id TEXT PRIMARY KEY);
++
++        CREATE TRIGGER vulns_dirty_ai AFTER INSERT ON vulns BEGIN
++            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
++            INSERT INTO vuln_counts(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = new.id);
++        END;
++        CREATE TRIGGER vulns_dirty_au AFTER UPDATE OF
++            description, modified, cwes, cpes, vendor, product, aliases, alt_title, kev, kev_name
++        ON vulns BEGIN
++            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
++        END;
++        CREATE TRIGGER vulns_signal_au AFTER UPDATE OF
++            epss, epss_pct, cvss, kev, kev_ransomware, published
++        ON vulns BEGIN
++            INSERT INTO vuln_signal(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_signal WHERE id = new.id);
++        END;
++        CREATE TRIGGER exploits_dirty_ai AFTER INSERT ON exploits BEGIN
++            INSERT INTO vuln_dirty(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.vuln_id);
++            INSERT INTO vuln_counts(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = new.vuln_id);
++        END;
++        CREATE TRIGGER packages_dirty_ai AFTER INSERT ON packages BEGIN
++            INSERT INTO vuln_dirty(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.vuln_id);
++            INSERT INTO vuln_counts(id) SELECT new.vuln_id WHERE NOT EXISTS (SELECT 1 FROM vuln_counts WHERE id = new.vuln_id);
++        END;
++
++        CREATE TRIGGER vulns_fts_ai AFTER INSERT ON vulns BEGIN
++            INSERT INTO vulns_fts(rowid, id, title, description, vendor, product, cwes, cats, aliases)
++            VALUES (new.rowid, new.id, new.title, new.description, new.vendor, new.product, new.cwes, new.cats, new.aliases);
++        END;
++        CREATE TRIGGER vulns_fts_ad AFTER DELETE ON vulns BEGIN
++            INSERT INTO vulns_fts(vulns_fts, rowid, id, title, description, vendor, product, cwes, cats, aliases)
++            VALUES ('delete', old.rowid, old.id, old.title, old.description, old.vendor, old.product, old.cwes, old.cats, old.aliases);
++        END;
++        CREATE TRIGGER vulns_fts_au AFTER UPDATE OF id, title, description, vendor, product, cwes, cats, aliases ON vulns BEGIN
++            INSERT INTO vulns_fts(vulns_fts, rowid, id, title, description, vendor, product, cwes, cats, aliases)
++            VALUES ('delete', old.rowid, old.id, old.title, old.description, old.vendor, old.product, old.cwes, old.cats, old.aliases);
++            INSERT INTO vulns_fts(rowid, id, title, description, vendor, product, cwes, cats, aliases)
++            VALUES (new.rowid, new.id, new.title, new.description, new.vendor, new.product, new.cwes, new.cats, new.aliases);
++        END;
++        ",
++        )?;
++        let _ = set_setting(conn, "index:triggers_v", "3");
++    }
++    // One-time bookkeeping for databases indexed by an older build.
++    if get_setting(conn, "index:seeded") != "1" {
++        let _ = conn.execute("INSERT OR IGNORE INTO vuln_dirty(id) SELECT id FROM vulns WHERE cats = ''", []);
++        let _ = set_setting(conn, "index:seeded", "1");
++        let n: i64 = conn.query_row("SELECT COUNT(*) FROM vulns", [], |r| r.get(0)).unwrap_or(0);
++        if n > 1000 {
++            // Products and ANALYZE statistics are already current; do not redo
++            // them on the first run of this build.
++            if get_setting(conn, "index:cpe_sig").is_empty() {
++                let sig: String = conn
++                    .query_row(
++                        "SELECT COUNT(*) || ':' || COALESCE(MAX(rowid), 0) FROM cpe_match",
++                        [],
++                        |r| r.get(0),
++                    )
++                    .unwrap_or_default();
++                let _ = set_setting(conn, "index:cpe_sig", &sig);
++            }
++            if get_setting(conn, "index:last_analyze").is_empty() {
++                let _ = set_setting(conn, "index:last_analyze", &now());
++            }
++        }
++    }
+     // v3 columns added to existing tables
+     let _ = conn.execute("ALTER TABLE capec ADD COLUMN attack TEXT NOT NULL DEFAULT ''", []);
+     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
