@@ -27,6 +27,14 @@ flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 csv = "1"
 
+# OS credential store for API keys (see src/secrets.rs). Linux/BSD use the
+# `secret-tool` CLI at runtime so no D-Bus/libdbus build dependency is needed.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
 
 [profile.release]
 opt-level = "s"

@@ -5,6 +5,7 @@ mod db;
 mod enrich;
 mod feeds;
 mod playbook;
+mod secrets;
 mod sync;
 mod taxonomy;
 mod versions;
@@ -457,9 +458,9 @@ async fn enrich(state: State<'_, AppState>, id: String, force: bool) -> Res<Valu
             }
         }
         let keys = enrich::Keys {
-            github: db::get_setting(&conn, "github_token"),
-            cvedetails: db::get_setting(&conn, "cvedetails_key"),
-            virustotal: db::get_setting(&conn, "vt_key"),
+            github: secrets::get(&conn, "github_token"),
+            cvedetails: secrets::get(&conn, "cvedetails_key"),
+            virustotal: secrets::get(&conn, "vt_key"),
         };
         (have, need, keys)
     };
@@ -580,7 +581,7 @@ fn start_sync(app: &tauri::AppHandle, full: bool) -> Res<()> {
                 // A run that died early (no network, killed feed) must not look like an
                 // attempt, otherwise the stale check would skip retrying for `auto_sync_hours`.
                 if let Ok(c) = crate::db::open(&db_path) {
-                    let _ = c.execute("DELETE FROM settings WHERE key = 'last_sync_start'", []);
+                    let _ = crate::db::set_setting(&c, "last_sync_failed", &crate::db::now());
                 }
                 let mut s = shared.lock().unwrap();
                 s.running = false;
@@ -651,12 +652,12 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
         },
         ai_model: db::get_setting(&conn, "ai_model"),
         ai_base_url: db::get_setting(&conn, "ai_base_url"),
-        ai_key_set: !db::get_setting(&conn, "ai_key").is_empty(),
+        ai_key_set: secrets::is_set(&conn, "ai_key"),
         ui_lang: db::get_setting(&conn, "ui_lang"),
-        github_token_set: !db::get_setting(&conn, "github_token").is_empty(),
-        vt_key_set: !db::get_setting(&conn, "vt_key").is_empty(),
-        cvedetails_key_set: !db::get_setting(&conn, "cvedetails_key").is_empty(),
-        nvd_api_key_set: !db::get_setting(&conn, "nvd_api_key").is_empty(),
+        github_token_set: secrets::is_set(&conn, "github_token"),
+        vt_key_set: secrets::is_set(&conn, "vt_key"),
+        cvedetails_key_set: secrets::is_set(&conn, "cvedetails_key"),
+        nvd_api_key_set: secrets::is_set(&conn, "nvd_api_key"),
         ai_auto: db::get_setting(&conn, "ai_auto") != "0",
         ai_auto_count: db::get_setting(&conn, "ai_auto_count").parse().unwrap_or(12),
         osv_ecosystems: opts.osv,
@@ -668,11 +669,14 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
 
 #[tauri::command]
 fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Res<()> {
-    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_base_url", "ai_key", "ui_lang", "github_token", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count", "vt_key", "cvedetails_key", "nvd_api_key"];
+    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_base_url", "ui_lang", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count"];
+    let conn = state.db.lock().map_err(err)?;
+    if secrets::KEYS.contains(&key.as_str()) {
+        return secrets::set(&conn, &key, &value);
+    }
     if !KEYS.contains(&key.as_str()) {
         return Err(format!("Unknown setting {key}"));
     }
-    let conn = state.db.lock().map_err(err)?;
     db::set_setting(&conn, &key, value.trim()).map_err(err)
 }
 
@@ -866,14 +870,16 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let db_path = dir.join("cvedeck.db");
             let conn = db::open(&db_path)?;
+            // Move any API keys/tokens still stored as plaintext in `settings`
+            // into the OS credential store (no-op where none is available).
+            secrets::migrate(&conn);
             let hours: i64 = db::get_setting(&conn, "auto_sync_hours").parse().unwrap_or(12);
-            // A sync records `last_sync_start` before it begins, so an interrupted
-            // run still counts: the app will not restart a full reindex at every
-            // launch just because the previous attempt was killed half-way.
-            let last = ["last_sync", "last_sync_start"]
-                .iter()
-                .filter_map(|k| chrono::DateTime::parse_from_rfc3339(&db::get_setting(&conn, k)).ok())
-                .max();
+            // `last_sync` is only written by a fully successful run; a failed,
+            // cancelled or interrupted run is retried after a short backoff
+            // (see sync::auto_sync_due).
+            let stale = sync::auto_sync_due(&conn, hours, chrono::Utc::now());
+            let last = db::get_setting(&conn, "last_sync");
+            let failed = db::get_setting(&conn, "last_sync_failed");
             app.manage(AppState {
                 db: Mutex::new(conn),
                 db_path,
@@ -883,14 +889,10 @@ pub fn run() {
                 home_cache: Mutex::new(None),
             });
             // Background auto-sync: first run, or when the data is stale.
-            let stale = last
-                .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() >= hours)
-                .unwrap_or(true);
             eprintln!(
-                "cvedeck: auto_sync_hours={hours} last={:?} stale={stale}",
-                last.map(|t| t.to_string())
+                "cvedeck: auto_sync_hours={hours} last={last:?} failed={failed:?} stale={stale}"
             );
-            if hours > 0 && stale {
+            if stale {
                 let h = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));

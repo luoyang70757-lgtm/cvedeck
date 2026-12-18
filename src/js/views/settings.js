@@ -41,7 +41,7 @@ export async function settings({ view }) {
             <div style="display:flex;gap:8px"><select class="input" id="s-aiauto" style="flex:1"><option value="1" ${s.ai_auto ? "selected" : ""}>On — new KEV entries and fresh critical / exploited CVEs</option><option value="0" ${!s.ai_auto ? "selected" : ""}>Off</option></select>
             <input class="input" id="s-aicount" type="number" min="1" max="200" value="${s.ai_auto_count}" style="width:90px" title="Max write-ups per sync"></div></div>
           <button class="btn primary" id="s-ai-save">${icon("lucide:save")}Save AI settings</button>
-          <p class="faint" style="font-size:12px;margin-top:10px">The key stays in your local database and is only sent to the provider you choose — for Custom, to the endpoint above.
+          <p class="faint" style="font-size:12px;margin-top:10px">The key is stored in your system keychain (not the local database) and is only sent to the provider you choose — for Custom, to the endpoint above.
             Ask CVEDeck needs tool calling: use <span class="mono">deepseek-chat</span> for DeepSeek, or a tool-capable model for Custom.</p>
         </div>
         <div class="box"><h3>${icon("lucide:key-round")}NVD API key (optional)</h3>

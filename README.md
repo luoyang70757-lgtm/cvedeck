@@ -120,7 +120,7 @@ Press `Ctrl+J`, or click **Ask** / **Ask about it** on a vulnerability. Paste an
 
 ## Privacy
 
-Everything is stored locally in `~/.local/share/io.github.hacker2025998.cvedeck/`. Only public feeds are downloaded. API keys stay in the local database and are sent only to their own service. The app follows the desktop theme in `~/.config/themes/current.json`.
+Everything is stored locally in `~/.local/share/io.github.hacker2025998.cvedeck/`. Only public feeds are downloaded. API keys are kept in the OS credential store (macOS Keychain, Windows Credential Manager, or `secret-tool` on Linux when available) and sent only to their own service; where no credential store is available they fall back to the local database. The app follows the desktop theme in `~/.config/themes/current.json`.
 
 ## Data sources and licences
 

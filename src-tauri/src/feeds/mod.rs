@@ -33,6 +33,18 @@ use std::path::{Path, PathBuf};
 
 pub const UA: &str = "CVEDeck/0.2 (open-source vulnerability library)";
 
+/// Stable cache file name for a feed URL.
+fn cache_name(url: &str) -> String {
+    url.trim_start_matches("https://")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect()
+}
+
+fn cache_path(cache: &Path, url: &str) -> PathBuf {
+    cache.join(cache_name(url))
+}
+
 /// Progress sink: (stage, detail, fraction 0..1 or negative for indeterminate).
 pub type Progress<'a> = &'a (dyn Fn(&str, &str, f64) + Send + Sync);
 
@@ -59,23 +71,25 @@ impl<'a> Ctx<'a> {
     /// content to import, `None` when the server says it has not changed and
     /// we already imported it (HTTP 304 / same ETag).
     ///
+    /// The archive is only kept while it is being imported: `commit_meta`
+    /// deletes it once the import succeeded, and the stored validators
+    /// (`feeds_meta`) drive the next conditional request. A 224 MB OSV archive
+    /// no longer stays on disk forever.
+    ///
     /// Interrupted downloads are resumable: the bytes go to `<name>.part` and
     /// the validator of the in-progress response is stored next to it in
     /// `<name>.part.meta`. The next attempt (or the next sync run) sends
-    /// `Range` + `If-Range`, so a 224 MB OSV archive restarts where it stopped
-    /// instead of from zero. If the file changed meanwhile, `If-Range` fails and
-    /// the server returns the full body, which overwrites the partial file.
+    /// `Range` + `If-Range`, so a download restarts where it stopped instead of
+    /// from zero. If the file changed meanwhile, `If-Range` fails and the
+    /// server returns the full body, which overwrites the partial file.
     pub fn fetch(&self, url: &str, stage: &str, label: &str) -> Result<Option<PathBuf>> {
-        let name: String = url
-            .trim_start_matches("https://")
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
-            .collect();
-        let path = self.cache.join(name);
+        let path = cache_path(&self.cache, url);
         let part = path.with_extension("part");
         let part_meta = path.with_extension("part.meta");
         let (etag, lm) = crate::db::feed_meta(self.conn, url);
-        let have = path.exists();
+        // We already imported a version of this URL iff a validator is stored.
+        // The archive itself was deleted after import (see commit_meta).
+        let known = !etag.is_empty() || !lm.is_empty();
         let url_s = url.to_string();
         let mut last_err = String::new();
         if self.force {
@@ -113,7 +127,7 @@ impl<'a> Ctx<'a> {
             let label_c = label.to_string();
             let res: Result<Option<(String, String)>> = self.rt.block_on(async {
                 let mut req = self.http.get(&url_c);
-                if have && !self.force && !resuming {
+                if known && !self.force && !resuming {
                     if !etag_c.is_empty() {
                         req = req.header("If-None-Match", &etag_c);
                     }
@@ -180,8 +194,10 @@ impl<'a> Ctx<'a> {
             match res {
                 Ok(None) => return Ok(None),
                 Ok(Some((e, l))) => {
-                    // An unchanged ETag means the same bytes: nothing to import.
-                    if have && !self.force && !e.is_empty() && e == etag {
+                    // An unchanged ETag means the same bytes as the version we
+                    // already imported: nothing to import and nothing to keep.
+                    if !self.force && !e.is_empty() && e == etag {
+                        let _ = std::fs::remove_file(&path);
                         return Ok(None);
                     }
                     self.pending_meta(url, &e, &l);
@@ -213,13 +229,23 @@ impl<'a> Ctx<'a> {
     pub fn commit_meta(&self) {
         PENDING.with(|p| {
             for (u, e, l) in p.borrow_mut().drain(..) {
-                let _ = crate::db::set_feed_meta(self.conn, &u, &e, &l);
+                if crate::db::set_feed_meta(self.conn, &u, &e, &l).is_ok() {
+                    // The archive was imported successfully; only the
+                    // validators are needed for the next conditional request.
+                    let _ = std::fs::remove_file(cache_path(&self.cache, &u));
+                }
             }
         });
     }
 
     pub fn discard_meta(&self) {
-        PENDING.with(|p| p.borrow_mut().clear());
+        PENDING.with(|p| {
+            for (u, _, _) in p.borrow_mut().drain(..) {
+                // An import that failed or was cancelled leaves bytes that can
+                // not be validated next time; drop them so they do not pile up.
+                let _ = std::fs::remove_file(cache_path(&self.cache, &u));
+            }
+        });
     }
 }
 
@@ -362,5 +388,117 @@ mod tests {
         assert_eq!(pretty("exchange_server"), "Exchange Server");
         assert_eq!(pretty("ios"), "IOS");
         assert_eq!(pretty("node.js"), "Node.js");
+    }
+
+    #[test]
+    fn commit_and_discard_clean_up_archives() {
+        let cache = std::env::temp_dir().join(format!("cvedeck-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = http_client().unwrap();
+        let progress = |_s: &str, _d: &str, _f: f64| {};
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctx = Ctx {
+            rt: &rt,
+            http,
+            conn: &conn,
+            cache: cache.clone(),
+            force: false,
+            progress: &progress,
+            cancel: &cancel,
+        };
+
+        let url = "https://example.com/feed.json";
+        let p = cache_path(&cache, url);
+        std::fs::write(&p, b"data").unwrap();
+        ctx.pending_meta(url, "etag-1", "lm-1");
+        ctx.commit_meta();
+        assert!(!p.exists(), "an imported archive must not stay on disk");
+        assert_eq!(crate::db::feed_meta(&conn, url), ("etag-1".into(), "lm-1".into()));
+
+        let url2 = "https://example.com/other.json";
+        let p2 = cache_path(&cache, url2);
+        std::fs::write(&p2, b"data").unwrap();
+        ctx.pending_meta(url2, "etag-2", "lm-2");
+        ctx.discard_meta();
+        assert!(!p2.exists(), "a failed import archive must not stay on disk");
+        assert_eq!(crate::db::feed_meta(&conn, url2), (String::new(), String::new()));
+
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn cached_validator_is_used_after_archive_is_deleted() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/feed.json");
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for n in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let k = s.read(&mut buf).unwrap();
+                    if k == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..k]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).to_string();
+                let resp = if n == 1 && text.to_lowercase().contains("if-none-match: \"v1\"") {
+                    "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nbody"
+                };
+                let _ = s.write_all(resp.as_bytes());
+                seen.push(text);
+            }
+            seen
+        });
+
+        let cache = std::env::temp_dir().join(format!("cvedeck-fetch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init(&conn).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let http = http_client().unwrap();
+        let progress = |_s: &str, _d: &str, _f: f64| {};
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let ctx = Ctx {
+            rt: &rt,
+            http,
+            conn: &conn,
+            cache: cache.clone(),
+            force: false,
+            progress: &progress,
+            cancel: &cancel,
+        };
+
+        let first = ctx.fetch(&url, "Test", "feed").unwrap().expect("new content");
+        assert_eq!(std::fs::read(&first).unwrap(), b"body");
+        ctx.commit_meta();
+        assert!(!first.exists(), "archive must be deleted after commit");
+        assert_eq!(crate::db::feed_meta(&conn, &url).0, "\"v1\"");
+
+        let second = ctx.fetch(&url, "Test", "feed").unwrap();
+        assert!(second.is_none(), "an unchanged feed must be skipped via 304");
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[1].to_lowercase().contains("if-none-match: \"v1\""),
+            "the second request must send the stored ETag even though the archive is gone: {}",
+            seen[1]
+        );
+
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

@@ -596,7 +596,7 @@ export const ZH = {
 "The first sync pulls the complete public record — every CVE, every known exploit,": "首次同步会拉取完整的公开记录——每个 CVE、每个已知漏洞利用，",
 "The impact class in which an attacker runs arbitrary code on the target, typically remotely and often unauthenticated. The most severe outcome, reached through injection, deserialization or memory corruption. Tagged as the result rather than the root-cause bug.": "攻击者可在目标上执行任意代码的影响类别，通常为远程且往往无需认证。这是最严重的结果，通过注入、反序列化或内存破坏达成。归类为结果而非根因漏洞。",
 "The investigator pivots across public sources: reverse image search, geolocation from photo details, username correlation across platforms, DNS/certificate transparency, and metadata in published documents. Each breadcrumb narrows identity, location or infrastructure.": "调查人员会借助公开来源多向追踪：反向图片搜索、依据照片细节进行地理定位、跨平台用户名关联、DNS/证书透明度以及已发布文档中的元数据。每条线索都能缩小身份、位置或基础设施的范围。",
-"The key stays in your local database and is only sent to the provider you choose — for Custom, to the endpoint above.": "密钥保存在你的本地数据库中，仅会发送到你选择的提供商——若选择 Custom，则发送到上方端点。",
+"The key is stored in your system keychain (not the local database) and is only sent to the provider you choose — for Custom, to the endpoint above.": "密钥保存在系统钥匙串中（而非本地数据库），仅会发送到你选择的提供商——若选择 Custom，则发送到上方端点。",
 "The language of the vulnerable code, from C to Solidity": "存在漏洞代码的语言，从 C 到 Solidity",
 "The largest CTF category. Identify the stack, find the intended bug class, and chain primitives to read the flag (a file, an env var, or an admin-only record).": "最大的 CTF 类别。识别技术栈，找到预期的漏洞类别，并串联利用原语以读取 flag（文件、环境变量或仅管理员可访问的记录）。",
 "The mathematical heavy lifting for crypto: lattice (LLL/Coppersmith), discrete-log and elliptic-curve attacks.": "密码学中的数学重头戏：格（LLL/Coppersmith）、离散对数与椭圆曲线攻击。",

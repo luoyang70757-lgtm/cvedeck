@@ -57,6 +57,76 @@ pub fn options_from_settings(conn: &Connection, force_full: bool) -> Options {
     }
 }
 
+/// Clean the download cache at the start of a sync. Fully imported archives
+/// are deleted as soon as `commit_meta` records their validators; anything
+/// else still lying around is a leftover from an interrupted run (or an old
+/// build that kept every archive) and is re-downloaded on demand. Fresh
+/// `.part` files are kept so a retry or the next sync can resume an interrupted
+/// download (Ctx::fetch).
+fn clean_cache(cache: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(cache) else { return };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "part" && ext != "meta" {
+            let _ = std::fs::remove_file(&p);
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() > 7 * 24 * 3600)
+            .unwrap_or(true);
+        if stale {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Wait before retrying after a failed, cancelled or interrupted sync.
+pub const RETRY_MINUTES: i64 = 60;
+
+/// Startup decision for the background auto-sync.
+///
+/// `last_sync` is written only by a fully successful run (every feed and the
+/// indexer succeeded, not cancelled). `last_sync_start` marks a running or
+/// killed run and `last_sync_failed` the end of a run with warnings. When
+/// either is newer than `last_sync`, retry every `RETRY_MINUTES` instead of
+/// waiting `auto_sync_hours`: an interrupted sync does not restart on every
+/// launch, and a failed feed is not hidden for days.
+pub fn auto_sync_due(conn: &Connection, hours: i64, now: chrono::DateTime<chrono::Utc>) -> bool {
+    if hours <= 0 {
+        return false;
+    }
+    let ts = |key: &str| {
+        chrono::DateTime::parse_from_rfc3339(&db::get_setting(conn, key))
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc))
+    };
+    let ok = ts("last_sync");
+    let attempt = [ts("last_sync_start"), ts("last_sync_failed")].into_iter().flatten().max();
+    let elapsed = |t: chrono::DateTime<chrono::Utc>| (now - t).num_minutes();
+    let retry = RETRY_MINUTES.min(hours * 60);
+    match ok {
+        Some(o) => match attempt {
+            // The last attempt did not succeed: retry after the short backoff.
+            Some(a) if a > o => elapsed(a) >= retry,
+            // The last attempt succeeded: wait the configured interval.
+            _ => elapsed(o) >= hours * 60,
+        },
+        None => match attempt {
+            Some(a) => elapsed(a) >= retry,
+            None => true,
+        },
+    }
+}
+
 /// Run a complete sync. `emit` is called on every progress change.
 pub fn run(
     db_path: &std::path::Path,
@@ -67,28 +137,7 @@ pub fn run(
     emit: &(dyn Fn(&Status) + Send + Sync),
 ) -> Result<()> {
     std::fs::create_dir_all(cache)?;
-    // Clean up stale partial downloads left by interrupted runs. Fresh ones are
-    // kept so a retry or the next sync can resume them (see Ctx::fetch).
-    if let Ok(entries) = std::fs::read_dir(cache) {
-        let now = std::time::SystemTime::now();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if ext != "part" && ext != "meta" {
-                continue;
-            }
-            let stale = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| now.duration_since(t).ok())
-                .map(|d| d.as_secs() > 7 * 24 * 3600)
-                .unwrap_or(true);
-            if stale {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
+    clean_cache(cache);
     let conn = db::open(db_path)?;
     if opts.force {
         db::clear_feed_meta(&conn)?;
@@ -132,6 +181,7 @@ pub fn run(
         progress: &progress,
         cancel,
     };
+    ctx.discard_meta();
     let log = |line: String| {
         let snap = {
             let mut s = status.lock().unwrap();
@@ -141,6 +191,9 @@ pub fn run(
         emit(&snap);
     };
     let fail = |what: &str, e: anyhow::Error| {
+        // A feed that failed mid-import must not leave its downloaded archive
+        // or its pending ETag behind (another feed's commit_meta could flush it).
+        ctx.discard_meta();
         let snap = {
             let mut s = status.lock().unwrap();
             s.errors.push(format!("{what}: {e}"));
@@ -207,11 +260,25 @@ pub fn run(
             fail("Indexing", e);
         }
     }
-    let _ = db::set_setting(&conn, "last_sync", &db::now());
-    // The Home aggregates are keyed by `last_sync`; every sync changes that
-    // stamp, so the next launch would recompute them on the UI thread. Do it
-    // here, with the freshly written pages still warm, before AI write-ups
-    // (which can take minutes and do not affect Home/stats aggregates).
+    // Only a run in which every feed and the indexer succeeded counts as
+    // synced. Warnings/cancellation leave `last_sync` untouched and stamp
+    // `last_sync_failed`, so the next launch retries after a short backoff
+    // (sync::auto_sync_due) instead of hiding the failure for auto_sync_hours.
+    // AI write-ups (step 11) are optional and do not affect this decision.
+    let clean = {
+        let s = status.lock().unwrap();
+        !ctx.cancelled() && s.errors.is_empty()
+    };
+    if clean {
+        let _ = db::set_setting(&conn, "last_sync", &db::now());
+        let _ = conn.execute("DELETE FROM settings WHERE key = 'last_sync_failed'", []);
+    } else {
+        let _ = db::set_setting(&conn, "last_sync_failed", &db::now());
+    }
+    // The Home aggregates are keyed by `last_sync`; every successful sync
+    // changes that stamp, so the next launch would recompute them on the UI
+    // thread. Do it here, with the freshly written pages still warm, before AI
+    // write-ups (which can take minutes and do not affect Home/stats aggregates).
     if !ctx.cancelled() {
         progress("Indexing", "warming caches", 0.99);
         crate::precompute_caches(&conn);
@@ -693,5 +760,63 @@ mod tests {
         assert_eq!(short_cwe("Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"), "SQL Injection");
         assert_eq!(short_cwe("Use After Free"), "Use After Free");
         assert_eq!(short_cwe("Improper Input Validation"), "Improper Input Validation");
+    }
+
+    fn utc(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn auto_sync_schedule_handles_success_failure_and_interrupt() {
+        let now = utc("2026-12-18T12:00:00Z");
+        let conn = Connection::open_in_memory().unwrap();
+        db::init(&conn).unwrap();
+        assert!(auto_sync_due(&conn, 168, now), "never synced -> due");
+        assert!(!auto_sync_due(&conn, 0, now), "manual only -> never due");
+
+        // Successful sync: wait the configured interval.
+        db::set_setting(&conn, "last_sync", "2026-12-08T12:00:00Z").unwrap();
+        assert!(auto_sync_due(&conn, 168, now), "10 days > 7 days");
+        db::set_setting(&conn, "last_sync", "2026-12-18T10:00:00Z").unwrap();
+        assert!(!auto_sync_due(&conn, 168, now), "2 hours < 7 days");
+
+        // Failed/cancelled run: retried after the short backoff, not hours.
+        db::set_setting(&conn, "last_sync_failed", "2026-12-18T11:30:00Z").unwrap();
+        assert!(!auto_sync_due(&conn, 168, now), "30 minutes < 1 hour backoff");
+        db::set_setting(&conn, "last_sync_failed", "2026-12-18T10:59:00Z").unwrap();
+        assert!(auto_sync_due(&conn, 168, now), "61 minutes > 1 hour backoff");
+
+        // Killed mid-run (only last_sync_start) is retried after the same backoff.
+        let killed = Connection::open_in_memory().unwrap();
+        db::init(&killed).unwrap();
+        db::set_setting(&killed, "last_sync_start", "2026-12-18T11:50:00Z").unwrap();
+        assert!(!auto_sync_due(&killed, 12, now));
+        db::set_setting(&killed, "last_sync_start", "2026-12-18T10:50:00Z").unwrap();
+        assert!(auto_sync_due(&killed, 12, now));
+
+        // A successful run after a failure clears the failure state.
+        let ok = Connection::open_in_memory().unwrap();
+        db::init(&ok).unwrap();
+        db::set_setting(&ok, "last_sync", "2026-12-18T11:55:00Z").unwrap();
+        db::set_setting(&ok, "last_sync_start", "2026-12-18T11:40:00Z").unwrap();
+        assert!(!auto_sync_due(&ok, 12, now));
+    }
+
+    #[test]
+    fn clean_cache_drops_archives_but_keeps_fresh_partials() {
+        let dir = std::env::temp_dir().join(format!("cvedeck-clean-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("example.com_feed.json");
+        let part = dir.join("example.com_other.part");
+        let meta = dir.join("example.com_other.part.meta");
+        for p in [&archive, &part, &meta] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        clean_cache(&dir);
+        assert!(!archive.exists(), "a leftover imported archive must be removed");
+        assert!(part.exists(), "a fresh partial download must be kept");
+        assert!(meta.exists(), "a fresh partial validator must be kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

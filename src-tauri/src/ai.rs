@@ -78,7 +78,7 @@ pub fn settings(conn: &rusqlite::Connection) -> (String, String, String, String)
     let p = crate::db::get_setting(conn, "ai_provider");
     (
         if p.is_empty() { "anthropic".into() } else { p },
-        crate::db::get_setting(conn, "ai_key"),
+        crate::secrets::get(conn, "ai_key"),
         crate::db::get_setting(conn, "ai_model"),
         crate::db::get_setting(conn, "ai_base_url"),
     )

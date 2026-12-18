@@ -590,7 +590,7 @@ fn api_windows(start: DateTime<Utc>, now: DateTime<Utc>) -> Vec<(DateTime<Utc>, 
 /// last successful API run (or since the newest NVD row we already have),
 /// in windows of at most 119 days, following `startIndex` pagination.
 fn sync_api(ctx: &Ctx) -> Result<usize> {
-    let key = db::get_setting(ctx.conn, "nvd_api_key");
+    let key = crate::secrets::get(ctx.conn, "nvd_api_key");
     let min_interval = if key.is_empty() {
         std::time::Duration::from_millis(6200)
     } else {
