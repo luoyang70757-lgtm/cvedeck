@@ -3,6 +3,7 @@
 import { html, raw, icon, invoke, listen, route, render, go, $, $$, store, loadSprite, loadCategories, fmtNum, fmtCompact, ago, esc, parseHash } from "./core.js";
 import { cover, gradient } from "./ui.js";
 import { home } from "./views/home.js";
+import { latest } from "./views/latest.js";
 import { list, browse, category, search, library } from "./views/lists.js";
 import { productsHub, productPage } from "./views/products.js";
 import { initAsk, toggleAsk } from "./chat.js";
@@ -50,6 +51,7 @@ function shell() {
         <div class="brand"><div class="logo">${icon("lucide:shield-half", "l")}</div><div><b>CVEDeck</b><small>vulnerability library</small></div></div>
         <nav class="nav" id="nav">
           <a href="#/home" data-r="/home">${icon("lucide:house")}<span>Home</span></a>
+          <a href="#/latest" data-r="/latest">${icon("lucide:newspaper")}<span>Latest</span></a>
           <a href="#/search" data-r="/search">${icon("lucide:search")}<span>Search</span></a>
           <a href="#/browse" data-r="/browse">${icon("lucide:layout-grid")}<span>Browse</span><span class="count" id="n-cats"></span></a>
           <a href="#/products" data-r="/products">${icon("lucide:boxes")}<span>Products & versions</span></a>
@@ -186,6 +188,7 @@ async function boot() {
   $("#n-cats").textContent = store.cats.length || "";
 
   route(/^\/home$/, home);
+  route(/^\/latest$/, latest);
   route(/^\/browse$/, browse);
   route(/^\/products$/, productsHub);
   route(/^\/learn$/, learnHome);

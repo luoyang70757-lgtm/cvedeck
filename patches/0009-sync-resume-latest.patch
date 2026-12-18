@@ -1,0 +1,1062 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+index 0000000..5d2ad8a
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,36 @@
++name: CI
++
++on:
++  push:
++  pull_request:
++
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Install Tauri build dependencies
++        run: |
++          sudo apt-get update
++          sudo apt-get install -y --no-install-recommends \
++            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
++            librsvg2-dev libxdo-dev libssl-dev build-essential curl wget file
++
++      - uses: dtolnay/rust-toolchain@stable
++        with:
++          components: rustfmt, clippy
++
++      - uses: Swatinem/rust-cache@v2
++        with:
++          workspaces: src-tauri
++
++      - name: Unit tests
++        run: cargo test --release --manifest-path src-tauri/Cargo.toml
++
++      - name: Clippy (errors fail, warnings allowed)
++        run: cargo clippy --release --all-targets --manifest-path src-tauri/Cargo.toml
++
++      - name: Formatting (advisory)
++        continue-on-error: true
++        run: cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
+diff --git a/README.md b/README.md
+index a105983..d287562 100644
+--- a/README.md
++++ b/README.md
+@@ -34,6 +34,7 @@ CVEDeck downloads the world's public vulnerability intelligence into a local SQL
+ | | |
+ |---|---|
+ | **Vulnerabilities** | Full NIST NVD history (CVSS, CWE, CPE version ranges, references), OSV / GitHub Advisory Database (17 ecosystems: PyPI, npm, Go, crates.io, Maven, Packagist, RubyGems, NuGet…) |
++| **Latest** | A dedicated **Latest** page (sidebar → Latest): newest CVEs by publish date, with last 24 h / 7 / 30 / 90 days / year windows, severity, KEV and exploit filters and infinite scroll. Terminal: `cvedeck --latest 20` |
+ | **Exploited in the wild** | CISA KEV (dates, required action, ransomware use), FIRST EPSS exploit probability + 30-day history |
+ | **Exploits** | Exploit-DB (source viewer with syntax highlighting, screenshots), Metasploit modules (exact `msfconsole` commands), nuclei templates (scan commands), GitHub PoCs (nomi-sec index + live search) |
+ | **Practice** | Vulhub docker-compose labs per CVE (`docker compose up -d` + write-up reader), labs per category from TryHackMe, Hack The Box, PortSwigger, Root-Me, pwn.college… |
+@@ -69,15 +70,46 @@ git clone https://github.com/HACKER2025998/cvedeck && cd cvedeck
+ 
+ On Windows, `install.ps1` installs Rust and the Visual Studio C++ Build Tools with winget if they are missing. It then builds the app and adds a Start menu entry. Use `install.ps1 -Release` to install the latest prebuilt release instead.
+ 
+-On first launch CVEDeck downloads everything: roughly 1 GB of feeds and 20–40 minutes, depending on your connection. Later syncs are incremental (HTTP caching, seconds to minutes) and run automatically every 12 hours by default.
++On first launch CVEDeck downloads everything: roughly 1 GB of feeds and 20–40 minutes, depending on your connection. Later syncs are incremental (HTTP caching, seconds to minutes); the app checks at launch and syncs automatically when the data is older than 12 hours by default.
+ 
+ ```bash
+ cvedeck --sync          # headless sync (cron/systemd friendly)
+ cvedeck --sync --full   # re-import the full NVD history
++cvedeck --sync --no-osv # skip the large OSV package archives (fast sync)
+ cvedeck --reindex       # rebuild categories, titles and search index
++cvedeck --latest 20     # the newest CVEs by publish date
+ cvedeck --versions php php 8.1.2   # vulnerabilities affecting one version, in the terminal
+ ```
+ 
++## Update strategy
++
++### When a sync runs
++
++- **Automatic (launch check):** a few seconds after the app starts, it compares the newer of `last_sync` / `last_sync_start` with `auto_sync_hours` (default **12 hours**; Settings → Sync offers 0 = manual only, 3, 6, 12, 24, 72 or 168 hours). If the data is stale, a normal background sync is started. There is no periodic timer while the app is running.
++- **Interrupted runs count:** `last_sync_start` is recorded before any work begins, so a cancelled or crashed sync does not trigger another full attempt on every launch.
++- **Manual:** the Sync button (bottom bar / top bar / Settings) runs a normal sync; **Full rebuild** (or `cvedeck --sync --full`) forces everything to be re-downloaded.
++- **Headless:** `cvedeck --sync` is meant for cron/systemd; `--full` forces a full rebuild and `--reindex` rebuilds derived indexes only.
++
++### Incremental by default
++
++- **NVD incremental sync uses the NVD API 2.0:** regular syncs query `https://services.nvd.nist.gov/rest/json/cves/2.0` by `lastModStartDate` / `lastModEndDate` (windows of up to 120 days, paginated 2000 at a time) so newly published or updated CVEs are picked up without waiting for the static feed files. The last successful watermark is stored in the `nvd_api_last` setting (on first run after upgrading it starts from the newest NVD `modified` timestamp already in the database). Rate limits: 5 requests / 30 s without a key, 50 / 30 s with a free NVD API key (Settings → NVD API key, optional).
++- **Full corpus load still uses bulk feeds:** first run, `nvd_full_done` reset, or `--full` / **Full rebuild** stream the official yearly `nvdcve-2.0-YYYY.json.gz` + `modified` feeds (tracked by `nvd_full_done`), which is much cheaper for ~400k CVEs. A normal sync automatically switches to full if the NVD corpus is missing or has fewer than 1000 rows.
++- **HTTP caching per feed:** each feed source is cached by URL in the app data directory. Requests send `If-None-Match` / `If-Modified-Since`; an HTTP 304 (or unchanged ETag) skips the download and parse entirely. Failed downloads retry up to 4 times with backoff, downloads go to a `.part` file and are renamed atomically, and stale `.part` files (older than 7 days) are cleaned on the next start.
++- **Resumable downloads:** an interrupted download keeps its `.part` file and the response validator in `.part.meta`; the next retry or sync sends `Range` + `If-Range`, so a large OSV archive (npm is ~220 MB) resumes where it stopped instead of restarting from zero. If the file changed meanwhile, the server returns the full body and the partial file is overwritten.
++- **Sources are independent:** NVD (API 2.0 incremental + yearly feeds for full loads), OSV (one archive per ecosystem, only changed package rows are upserted and removed rows deleted), EPSS (daily), CISA KEV, Exploit-DB, Metasploit, Nuclei, PoC-in-GitHub, MITRE CWE/CAPEC, ATT&CK and Vulhub each update on their own schedule/cache state.
++- **Indexing is incremental:** database triggers mark upserted rows in `vuln_dirty` / `vuln_signal` / `vuln_counts`; the finalize step re-classifies, re-counts and updates full-text search only for those rows. If nothing is dirty and the CPE signature is unchanged, the indexing step is skipped as "up to date". A full index rebuild happens only with `cvedeck --reindex` (or when forced / the CPE signature changes).
++- **AI write-ups** (optional, requires an API key): after a sync, new KEV entries and fresh critical/exploited CVEs are queued for automatic write-ups.
++
++### Partial failures
++
++- A failing source does not roll back or block the others: the error is recorded in the sync warnings, `last_sync` still advances, and the library shows the latest data from the sources that succeeded.
++- A sync that finished with warnings is reported as "Sync finished with warnings" with the error details; the warning icon's tooltip also lists them. Only a sync with no errors shows "Library up to date".
++- The warning state is kept in memory only, so it resets when the app is restarted.
++
++### Application updates
++
++- CVEDeck has no built-in auto-updater; update the application binary manually (download a release or rebuild from source as described under Install). Data sync is independent of app updates.
++
+ ## Ask CVEDeck (Claude)
+ 
+ Press `Ctrl+J`, or click **Ask** / **Ask about it** on a vulnerability. Paste an Anthropic API key in Settings → AI (the default model is `claude-opus-5-5`). The assistant answers by searching the library and reading full entries and per-version product data. It cites the CVE ids it used, and those ids are clickable. With a key set, CVEDeck also writes a reference write-up automatically after each sync for new KEV entries and fresh critical or exploited CVEs.
+diff --git a/src-tauri/src/db.rs b/src-tauri/src/db.rs
+index c37ec07..eafc03e 100644
+--- a/src-tauri/src/db.rs
++++ b/src-tauri/src/db.rs
+@@ -268,7 +268,7 @@ pub fn init(conn: &Connection) -> Result<()> {
+     // statement that fired them. An `INSERT ... ON CONFLICT DO UPDATE` (the
+     // upsert path used by every feed) aborts a trigger's `INSERT OR IGNORE`,
+     // which is why the markers use `WHERE NOT EXISTS` instead.
+-    if get_setting(conn, "index:triggers_v") != "4" {
++    if get_setting(conn, "index:triggers_v") != "5" {
+         conn.execute_batch(
+             "
+         DROP TRIGGER IF EXISTS vulns_dirty_ai;
+@@ -302,7 +302,7 @@ pub fn init(conn: &Connection) -> Result<()> {
+           OR old.kev IS NOT new.kev
+           OR old.kev_name IS NOT new.kev_name
+         BEGIN
+-            INSERT INTO vulns_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
++            INSERT INTO vuln_dirty(id) SELECT new.id WHERE NOT EXISTS (SELECT 1 FROM vuln_dirty WHERE id = new.id);
+         END;
+         CREATE TRIGGER vulns_signal_au AFTER UPDATE OF
+             epss, epss_pct, cvss, kev, kev_ransomware, published
+@@ -341,7 +341,7 @@ pub fn init(conn: &Connection) -> Result<()> {
+         END;
+         ",
+         )?;
+-        let _ = set_setting(conn, "index:triggers_v", "4");
++        let _ = set_setting(conn, "index:triggers_v", "5");
+     }
+     // One-time bookkeeping for databases indexed by an older build.
+     if get_setting(conn, "index:seeded") != "1" {
+@@ -641,6 +641,7 @@ pub struct Filters {
+     pub rce: bool,
+     pub year: Option<i32>,
+     pub min_epss: Option<f64>,
++    pub since_days: Option<i64>, // published within the last N days
+     pub category: Option<String>,
+     pub sort: String,          // new | heat | cvss | epss | kev | updated | id
+ }
+@@ -699,6 +700,13 @@ pub fn filter_sql(
+         args.push(Box::new(e));
+         w.push(format!("v.epss >= ?{}", args.len()));
+     }
++    if let Some(d) = f.since_days.filter(|d| *d > 0) {
++        args.push(Box::new(d.to_string()));
++        w.push(format!(
++            "v.published >= date('now', '-' || ?{} || ' days')",
++            args.len()
++        ));
++    }
+     if w.is_empty() {
+         String::new()
+     } else {
+@@ -1235,3 +1243,68 @@ pub fn attack_for(conn: &Connection, id: &str, cwes: &[String]) -> Result<Vec<Va
+     }
+     Ok(out)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dirty_triggers_target_existing_tables() {
++        let conn = Connection::open_in_memory().unwrap();
++        init(&conn).unwrap();
++        assert_eq!(get_setting(&conn, "index:triggers_v"), "5");
++        conn.execute("INSERT INTO vulns (id) VALUES ('CVE-2026-0001')", []).unwrap();
++        conn.execute("UPDATE vulns SET aliases = 'GHSA-test-0001' WHERE id = 'CVE-2026-0001'", []).unwrap();
++        let dirty: i64 = conn
++            .query_row("SELECT COUNT(*) FROM vuln_dirty", [], |r| r.get(0))
++            .unwrap();
++        assert_eq!(dirty, 1, "an UPDATE must be recorded in vuln_dirty");
++        conn.execute("UPDATE vulns SET epss = 0.42 WHERE id = 'CVE-2026-0001'", []).unwrap();
++        let signal: i64 = conn
++            .query_row("SELECT COUNT(*) FROM vuln_signal", [], |r| r.get(0))
++            .unwrap();
++        assert_eq!(signal, 1, "ranking-only changes go to vuln_signal");
++    }
++
++    #[test]
++    fn triggers_are_recreated_when_version_changes() {
++        let conn = Connection::open_in_memory().unwrap();
++        init(&conn).unwrap();
++        // Simulate a database written by the older build: drop the trigger and
++        // reset the version; init must recreate it with the fixed table name.
++        set_setting(&conn, "index:triggers_v", "4").unwrap();
++        conn.execute("DROP TRIGGER IF EXISTS vulns_dirty_au", []).unwrap();
++        init(&conn).unwrap();
++        assert_eq!(get_setting(&conn, "index:triggers_v"), "5");
++        let sql: String = conn
++            .query_row("SELECT sql FROM sqlite_master WHERE name = 'vulns_dirty_au'", [], |r| r.get(0))
++            .unwrap();
++        assert!(sql.contains("INSERT INTO vuln_dirty"), "trigger must target vuln_dirty");
++        assert!(!sql.contains("INSERT INTO vulns_dirty"), "the old misspelled table must be gone");
++    }
++
++    #[test]
++    fn since_days_filter_limits_by_publish_date() {
++        let conn = Connection::open_in_memory().unwrap();
++        init(&conn).unwrap();
++        conn.execute(
++            "INSERT INTO vulns (id, published) VALUES ('CVE-2020-0001', '2020-01-01T00:00:00')",
++            [],
++        )
++        .unwrap();
++        conn.execute(
++            "INSERT INTO vulns (id, published) VALUES ('CVE-2026-0002', '2026-12-14T00:00:00')",
++            [],
++        )
++        .unwrap();
++        let recent = Filters {
++            since_days: Some(30),
++            ..Default::default()
++        };
++        let (_rows, total) = list(&conn, &recent, 0, 10).unwrap();
++        assert_eq!(total, 1, "only the recent vulnerability matches the window");
++        let all = Filters::default();
++        let (_rows, total) = list(&conn, &all, 0, 10).unwrap();
++        assert_eq!(total, 2);
++    }
++}
+diff --git a/src-tauri/src/feeds/mod.rs b/src-tauri/src/feeds/mod.rs
+index ca35ccb..38ead81 100644
+--- a/src-tauri/src/feeds/mod.rs
++++ b/src-tauri/src/feeds/mod.rs
+@@ -2,7 +2,7 @@
+ //! unchanged feed is not downloaded or parsed again) and writes into SQLite.
+ //!
+ //! Sources
+-//!   nvd        NIST NVD 2.0 yearly + modified feeds (every CVE since 1999)
++//!   nvd        NIST NVD 2.0: yearly bulk feeds for full loads + API 2.0 lastMod incremental sync
+ //!   kev        CISA Known Exploited Vulnerabilities
+ //!   epss       FIRST EPSS exploit-prediction scores (daily)
+ //!   exploitdb  Exploit-DB (OffSec) exploit archive
+@@ -58,6 +58,13 @@ impl<'a> Ctx<'a> {
+     /// Download `url` into the cache. Returns `Some(path)` when there is new
+     /// content to import, `None` when the server says it has not changed and
+     /// we already imported it (HTTP 304 / same ETag).
++    ///
++    /// Interrupted downloads are resumable: the bytes go to `<name>.part` and
++    /// the validator of the in-progress response is stored next to it in
++    /// `<name>.part.meta`. The next attempt (or the next sync run) sends
++    /// `Range` + `If-Range`, so a 224 MB OSV archive restarts where it stopped
++    /// instead of from zero. If the file changed meanwhile, `If-Range` fails and
++    /// the server returns the full body, which overwrites the partial file.
+     pub fn fetch(&self, url: &str, stage: &str, label: &str) -> Result<Option<PathBuf>> {
+         let name: String = url
+             .trim_start_matches("https://")
+@@ -65,38 +72,87 @@ impl<'a> Ctx<'a> {
+             .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+             .collect();
+         let path = self.cache.join(name);
++        let part = path.with_extension("part");
++        let part_meta = path.with_extension("part.meta");
+         let (etag, lm) = crate::db::feed_meta(self.conn, url);
+         let have = path.exists();
+         let url_s = url.to_string();
+         let mut last_err = String::new();
++        if self.force {
++            // Full rebuilds never resume old bytes.
++            let _ = std::fs::remove_file(&part);
++            let _ = std::fs::remove_file(&part_meta);
++        }
+         for attempt in 1..=4u64 {
+             if self.cancelled() {
+                 return Err(anyhow!("cancelled"));
+             }
++            let plen = if self.force {
++                0
++            } else {
++                std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
++            };
++            let (petag, _plm) = if plen > 0 {
++                std::fs::read_to_string(&part_meta)
++                    .ok()
++                    .map(|s| {
++                        let mut it = s.lines();
++                        (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string())
++                    })
++                    .unwrap_or_default()
++            } else {
++                (String::new(), String::new())
++            };
++            let resuming = plen > 0 && !petag.is_empty();
++            let etag_c = etag.clone();
++            let lm_c = lm.clone();
++            let part_c = part.clone();
++            let part_meta_c = part_meta.clone();
++            let path_c = path.clone();
++            let url_c = url_s.clone();
++            let label_c = label.to_string();
+             let res: Result<Option<(String, String)>> = self.rt.block_on(async {
+-                let mut req = self.http.get(&url_s);
+-                if have && !self.force {
+-                    if !etag.is_empty() {
+-                        req = req.header("If-None-Match", &etag);
++                let mut req = self.http.get(&url_c);
++                if have && !self.force && !resuming {
++                    if !etag_c.is_empty() {
++                        req = req.header("If-None-Match", &etag_c);
+                     }
+-                    if !lm.is_empty() {
+-                        req = req.header("If-Modified-Since", &lm);
++                    if !lm_c.is_empty() {
++                        req = req.header("If-Modified-Since", &lm_c);
+                     }
+                 }
++                if resuming {
++                    req = req.header("Range", format!("bytes={plen}-"));
++                    req = req.header("If-Range", &petag);
++                }
+                 let mut resp = req.send().await?;
+                 let status = resp.status();
+                 if status == reqwest::StatusCode::NOT_MODIFIED {
+                     return Ok(None);
+                 }
++                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
++                    let _ = std::fs::remove_file(&part_c);
++                    let _ = std::fs::remove_file(&part_meta_c);
++                    return Err(anyhow!("HTTP 416 (partial download out of date)"));
++                }
+                 if !status.is_success() {
+                     return Err(anyhow!("HTTP {status}"));
+                 }
++                let appending = resuming && status == reqwest::StatusCode::PARTIAL_CONTENT;
+                 let new_etag = header(&resp, "etag");
+                 let new_lm = header(&resp, "last-modified");
+-                let total = resp.content_length().unwrap_or(0) as f64;
+-                let tmp = path.with_extension("part");
+-                let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+-                let mut got = 0f64;
++                let start_off = if appending { plen } else { 0 };
++                // Record the validator before streaming, so a crash mid-download
++                // leaves enough state to resume with If-Range later.
++                let _ = std::fs::write(&part_meta_c, format!("{new_etag}\n{new_lm}\n"));
++                let clen = resp.content_length().unwrap_or(0);
++                let total = if clen > 0 { (start_off + clen) as f64 } else { 0.0 };
++                let mut f = std::io::BufWriter::new(if appending {
++                    std::fs::OpenOptions::new().append(true).open(&part_c)?
++                } else {
++                    std::fs::File::create(&part_c)?
++                });
++                let mut got = start_off as f64;
+                 let mut last_tick = std::time::Instant::now();
+                 while let Some(chunk) = resp.chunk().await? {
+                     f.write_all(&chunk)?;
+@@ -105,9 +161,9 @@ impl<'a> Ctx<'a> {
+                         last_tick = std::time::Instant::now();
+                         let mb = got / 1_048_576.0;
+                         let detail = if total > 0.0 {
+-                            format!("{label} — downloading {mb:.1} / {:.1} MB", total / 1_048_576.0)
++                            format!("{label_c} — downloading {mb:.1} / {:.1} MB", total / 1_048_576.0)
+                         } else {
+-                            format!("{label} — downloading {mb:.1} MB")
++                            format!("{label_c} — downloading {mb:.1} MB")
+                         };
+                         (self.progress)(stage, &detail, if total > 0.0 { got / total } else { -1.0 });
+                     }
+@@ -117,7 +173,8 @@ impl<'a> Ctx<'a> {
+                 }
+                 f.flush()?;
+                 drop(f);
+-                std::fs::rename(&tmp, &path)?;
++                std::fs::rename(&part_c, &path_c)?;
++                let _ = std::fs::remove_file(&part_meta_c);
+                 Ok(Some((new_etag, new_lm)))
+             });
+             match res {
+@@ -131,7 +188,8 @@ impl<'a> Ctx<'a> {
+                     return Ok(Some(path));
+                 }
+                 Err(e) => {
+-                    let _ = std::fs::remove_file(path.with_extension("part"));
++                    // Keep the partial file (and its validator) for the next
++                    // attempt or run; only 416 removed it above.
+                     last_err = e.to_string();
+                     if last_err == "cancelled" {
+                         return Err(e);
+diff --git a/src-tauri/src/feeds/nvd.rs b/src-tauri/src/feeds/nvd.rs
+index 0784cc9..d62ecd2 100644
+--- a/src-tauri/src/feeds/nvd.rs
++++ b/src-tauri/src/feeds/nvd.rs
+@@ -1,25 +1,43 @@
+-//! NIST NVD 2.0 JSON feeds — the complete CVE corpus.
++//! NIST NVD 2.0 data.
+ //!
+-//! The yearly files (nvdcve-2.0-YYYY.json.gz, 2002 covers 1999-2002) hold every
+-//! CVE; `modified` holds the last 8 days of changes. We stream-parse them: the
+-//! `vulnerabilities` array is visited one element at a time, so even the
+-//! largest year never sits in memory as a whole.
++//! Full corpus / first run / `--full`: stream-parse the official yearly +
++//! modified JSON feeds (nvdcve-2.0-YYYY.json.gz), visiting the
++//! `vulnerabilities` array one element at a time so even the largest year
++//! never sits in memory as a whole.
++//!
++//! Regular incremental syncs: query the NVD API 2.0
++//! (`services.nvd.nist.gov/rest/json/cves/2.0`) by `lastModStartDate` /
++//! `lastModEndDate` windows (max 120 days per window) so freshly published or
++//! updated CVEs are picked up without waiting for the static feed files.
+ 
+ use super::{norm_date, Batch, Ctx};
+ use crate::db::{self, VulnIn};
+ use anyhow::Result;
++use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, TimeZone, Utc};
+ use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+ use serde::{Deserialize, Deserializer};
+ use serde_json::{json, Value};
+ use std::fmt;
+ 
+ const BASE: &str = "https://nvd.nist.gov/feeds/json/cve/2.0";
++const API_BASE: &str = "https://services.nvd.nist.gov/rest/json/cves/2.0";
++const API_PAGE: i64 = 2000;
++const API_WINDOW_DAYS: i64 = 119;
+ 
+ #[derive(Deserialize)]
+ struct Item {
+     cve: Cve,
+ }
+ 
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct ApiResponse {
++    #[serde(default)]
++    total_results: i64,
++    #[serde(default)]
++    vulnerabilities: Vec<Item>,
++}
++
+ #[derive(Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ struct Cve {
+@@ -379,6 +397,30 @@ impl<'de, 'f, F: FnMut(Item)> Visitor<'de> for Items<'f, F> {
+     }
+ }
+ 
++/// Upsert one parsed CVE (or remove it when NVD now marks it Rejected).
++/// Returns `Ok(true)` when imported, `Ok(false)` when removed.
++fn store_item(conn: &rusqlite::Connection, it: Item) -> Result<bool> {
++    let id = it.cve.id.clone();
++    let rows = cpe_rows(&it.cve);
++    match convert(it.cve) {
++        Some(v) => {
++            db::upsert_vuln(conn, &v)?;
++            db::replace_cpe_rows(conn, &v.id, &rows)?;
++            if !v.kev_name.is_empty() {
++                let _ = conn.execute(
++                    "UPDATE vulns SET kev_name = ?2 WHERE id = ?1 AND kev_name = ''",
++                    rusqlite::params![v.id, v.kev_name],
++                );
++            }
++            Ok(true)
++        }
++        None => {
++            let _ = conn.execute("DELETE FROM vulns WHERE id = ?1", [&id]);
++            Ok(false)
++        }
++    }
++}
++
+ /// Import one feed file. Returns (imported, rejected-removed).
+ fn import_file(ctx: &Ctx, path: &std::path::Path, label: &str) -> Result<(usize, usize)> {
+     let reader = std::io::BufReader::with_capacity(1 << 20, super::gz_reader(path)?);
+@@ -391,29 +433,12 @@ fn import_file(ctx: &Ctx, path: &std::path::Path, label: &str) -> Result<(usize,
+         if err.is_some() {
+             return;
+         }
+-        let id = it.cve.id.clone();
+-        let rows = cpe_rows(&it.cve);
+-        match convert(it.cve) {
+-            Some(v) => {
+-                if let Err(e) = db::upsert_vuln(ctx.conn, &v) {
+-                    err = Some(e);
+-                    return;
+-                }
+-                if let Err(e) = db::replace_cpe_rows(ctx.conn, &v.id, &rows) {
+-                    err = Some(e);
+-                    return;
+-                }
+-                if !v.kev_name.is_empty() {
+-                    let _ = ctx.conn.execute(
+-                        "UPDATE vulns SET kev_name = ?2 WHERE id = ?1 AND kev_name = ''",
+-                        rusqlite::params![v.id, v.kev_name],
+-                    );
+-                }
+-                n += 1;
+-            }
+-            None => {
+-                let _ = ctx.conn.execute("DELETE FROM vulns WHERE id = ?1", [&id]);
+-                removed += 1;
++        match store_item(ctx.conn, it) {
++            Ok(true) => n += 1,
++            Ok(false) => removed += 1,
++            Err(e) => {
++                err = Some(e);
++                return;
+             }
+         }
+         let _ = batch.tick();
+@@ -429,19 +454,10 @@ fn import_file(ctx: &Ctx, path: &std::path::Path, label: &str) -> Result<(usize,
+     Ok((n, removed))
+ }
+ 
+-/// Import the full corpus (first run / rebuild) or just the recent changes.
+-pub fn sync(ctx: &Ctx, full: bool) -> Result<usize> {
+-    let this_year = chrono::Utc::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
+-    let mut feeds: Vec<String> = Vec::new();
+-    if full {
+-        for y in 2002..=this_year {
+-            feeds.push(format!("{y}"));
+-        }
+-    } else {
+-        // The current and previous year change constantly (new CVEs, NVD analysis).
+-        feeds.push(format!("{}", this_year - 1));
+-        feeds.push(format!("{this_year}"));
+-    }
++/// Import the full corpus (first run / rebuild) from the official yearly feeds.
++fn sync_feeds(ctx: &Ctx) -> Result<usize> {
++    let this_year = Utc::now().format("%Y").to_string().parse::<i32>().unwrap_or(2026);
++    let mut feeds: Vec<String> = (2002..=this_year).map(|y| y.to_string()).collect();
+     feeds.push("modified".into());
+     let total = feeds.len() as f64;
+     let mut count = 0;
+@@ -463,3 +479,253 @@ pub fn sync(ctx: &Ctx, full: bool) -> Result<usize> {
+     }
+     Ok(count)
+ }
++
++fn parse_utc(s: &str) -> Option<DateTime<Utc>> {
++    let s = s.trim();
++    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
++        return Some(d.with_timezone(&Utc));
++    }
++    let head: String = s.chars().take(19).collect();
++    if let Ok(n) = NaiveDateTime::parse_from_str(&head, "%Y-%m-%dT%H:%M:%S") {
++        return Some(Utc.from_utc_datetime(&n));
++    }
++    if let Ok(d) = chrono::NaiveDate::parse_from_str(&s.chars().take(10).collect::<String>(), "%Y-%m-%d") {
++        return Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?));
++    }
++    None
++}
++
++fn api_date(dt: DateTime<Utc>) -> String {
++    dt.format("%Y-%m-%dT%H:%M:%S.000+00:00").to_string()
++}
++
++fn sleep_cancel(ctx: &Ctx, dur: std::time::Duration) -> Result<()> {
++    let mut left = dur;
++    while !left.is_zero() {
++        if ctx.cancelled() {
++            return Err(anyhow::anyhow!("cancelled"));
++        }
++        let chunk = left.min(std::time::Duration::from_millis(200));
++        std::thread::sleep(chunk);
++        left -= chunk;
++    }
++    Ok(())
++}
++
++/// One NVD API 2.0 page request with client-side rate limiting and retries.
++/// Without an API key NVD allows 5 requests per rolling 30 seconds (6.2 s
++/// spacing here); with a key 50 per 30 seconds (0.65 s spacing).
++fn api_request(
++    ctx: &Ctx,
++    start_s: &str,
++    end_s: &str,
++    start_index: i64,
++    key: &str,
++    last_req: &mut Option<std::time::Instant>,
++    min_interval: std::time::Duration,
++) -> Result<ApiResponse> {
++    let mut last_err = String::new();
++    for attempt in 1..=5u64 {
++        if ctx.cancelled() {
++            return Err(anyhow::anyhow!("cancelled"));
++        }
++        if let Some(t) = *last_req {
++            let elapsed = t.elapsed();
++            if elapsed < min_interval {
++                sleep_cancel(ctx, min_interval - elapsed)?;
++            }
++        }
++        *last_req = Some(std::time::Instant::now());
++        let start_idx = start_index.to_string();
++        let page = API_PAGE.to_string();
++        let params = [
++            ("lastModStartDate", start_s),
++            ("lastModEndDate", end_s),
++            ("startIndex", start_idx.as_str()),
++            ("resultsPerPage", page.as_str()),
++        ];
++        let res: Result<ApiResponse> = ctx.rt.block_on(async {
++            let mut req = ctx.http.get(API_BASE).query(&params);
++            if !key.is_empty() {
++                req = req.header("apiKey", key);
++            }
++            let resp = req.send().await?;
++            let status = resp.status();
++            if !status.is_success() {
++                let body = resp.text().await.unwrap_or_default();
++                let snippet: String = body.chars().take(200).collect();
++                return Err(anyhow::anyhow!("HTTP {status}: {snippet}"));
++            }
++            resp.json::<ApiResponse>().await.map_err(|e| anyhow::anyhow!(e))
++        });
++        match res {
++            Ok(r) => return Ok(r),
++            Err(e) => {
++                last_err = e.to_string();
++                if attempt < 5 {
++                    let short: String = last_err.chars().take(80).collect();
++                    ctx.report("NVD", &format!("API retry {attempt}: {short}"), -1.0);
++                    sleep_cancel(ctx, std::time::Duration::from_secs(6 * attempt))?;
++                }
++            }
++        }
++    }
++    Err(anyhow::anyhow!("NVD API: {last_err}"))
++}
++
++/// Split `start..now` into non-overlapping windows of at most
++/// `API_WINDOW_DAYS` (the API rejects longer `lastMod` ranges).
++fn api_windows(start: DateTime<Utc>, now: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
++    let mut out = Vec::new();
++    let mut cur = start;
++    while cur < now {
++        let end = std::cmp::min(cur + ChronoDuration::days(API_WINDOW_DAYS), now);
++        out.push((cur, end));
++        cur = end;
++    }
++    out
++}
++
++/// Incremental sync through the NVD API 2.0: fetch CVEs modified since the
++/// last successful API run (or since the newest NVD row we already have),
++/// in windows of at most 119 days, following `startIndex` pagination.
++fn sync_api(ctx: &Ctx) -> Result<usize> {
++    let key = db::get_setting(ctx.conn, "nvd_api_key");
++    let min_interval = if key.is_empty() {
++        std::time::Duration::from_millis(6200)
++    } else {
++        std::time::Duration::from_millis(650)
++    };
++    let now = Utc::now();
++    let mut start = parse_utc(&db::get_setting(ctx.conn, "nvd_api_last"));
++    if start.is_none() {
++        let max_mod: Option<String> = ctx
++            .conn
++            .query_row("SELECT MAX(modified) FROM vulns WHERE source = 'nvd'", [], |r| r.get(0))
++            .ok();
++        start = max_mod.as_deref().and_then(parse_utc);
++    }
++    let mut cur = match start {
++        Some(t) => t - ChronoDuration::minutes(10),
++        None => now - ChronoDuration::days(8),
++    };
++    if cur >= now {
++        cur = now - ChronoDuration::minutes(10);
++    }
++    let mut last_req: Option<std::time::Instant> = None;
++    let mut total = 0usize;
++    for (cur, end) in api_windows(cur, now) {
++        if ctx.cancelled() {
++            return Err(anyhow::anyhow!("cancelled"));
++        }
++        let start_s = api_date(cur);
++        let end_s = api_date(end);
++        let mut start_index: i64 = 0;
++        loop {
++            let resp = api_request(ctx, &start_s, &end_s, start_index, &key, &mut last_req, min_interval)?;
++            let total_results = resp.total_results;
++            let got = resp.vulnerabilities.len();
++            if got == 0 {
++                break;
++            }
++            ctx.report(
++                "NVD",
++                &format!(
++                    "API — {}..{} · {}/{}",
++                    &start_s[..10],
++                    &end_s[..10],
++                    (start_index + got as i64).min(total_results),
++                    total_results
++                ),
++                -1.0,
++            );
++            let mut batch = Batch::begin(ctx.conn, 2000)?;
++            let mut failed: Option<anyhow::Error> = None;
++            for it in resp.vulnerabilities {
++                match store_item(ctx.conn, it) {
++                    Ok(true) => total += 1,
++                    Ok(false) => {}
++                    Err(e) => {
++                        failed = Some(e);
++                        break;
++                    }
++                }
++                if let Err(e) = batch.tick() {
++                    failed = Some(e);
++                    break;
++                }
++            }
++            if let Some(e) = failed {
++                drop(batch);
++                let _ = ctx.conn.execute_batch("ROLLBACK;");
++                return Err(e);
++            }
++            batch.commit()?;
++            start_index += got as i64;
++            if start_index >= total_results {
++                break;
++            }
++        }
++    }
++    let _ = db::set_setting(ctx.conn, "nvd_api_last", &now.to_rfc3339());
++    let detail = if total == 0 {
++        "API — up to date".to_string()
++    } else {
++        format!("API — {total} CVE records updated")
++    };
++    ctx.report("NVD", &detail, 1.0);
++    Ok(total)
++}
++
++/// Incremental syncs use the NVD API 2.0; first run / full rebuild use the
++/// official yearly bulk feeds (much cheaper for ~400k CVEs).
++pub fn sync(ctx: &Ctx, full: bool) -> Result<usize> {
++    if full {
++        sync_feeds(ctx)
++    } else {
++        sync_api(ctx)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn parse_utc_accepts_api_and_db_formats() {
++        let t = parse_utc("2026-12-10T14:18:25.143+00:00").unwrap();
++        assert_eq!(t.format("%Y-%m-%dT%H:%M:%S").to_string(), "2026-12-10T14:18:25");
++        let t2 = parse_utc("2026-12-10T14:18:25").unwrap();
++        assert_eq!(
++            t.format("%Y-%m-%dT%H:%M:%S").to_string(),
++            t2.format("%Y-%m-%dT%H:%M:%S").to_string()
++        );
++        let t3 = parse_utc("2026-12-10").unwrap();
++        assert_eq!(t3.format("%Y-%m-%d").to_string(), "2026-12-10");
++        assert!(parse_utc("").is_none());
++        assert!(parse_utc("not a date").is_none());
++    }
++
++    #[test]
++    fn api_windows_cover_the_requested_range_without_overflow() {
++        let now = Utc::now();
++        let start = now - ChronoDuration::days(300);
++        let windows = api_windows(start, now);
++        assert_eq!(windows.len(), 3);
++        assert_eq!(windows.first().unwrap().0, start);
++        assert_eq!(windows.last().unwrap().1, now);
++        for (a, b) in &windows {
++            assert!(*b - *a <= ChronoDuration::days(API_WINDOW_DAYS));
++            assert!(b > a);
++        }
++        let covered: i64 = windows.iter().map(|(a, b)| (*b - *a).num_days()).sum();
++        assert_eq!(covered, 300);
++    }
++
++    #[test]
++    fn api_dates_are_utc_with_offset() {
++        let t = parse_utc("2026-12-10T14:18:25Z").unwrap();
++        let s = api_date(t);
++        assert_eq!(s, "2026-12-10T14:18:25.000+00:00");
++    }
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index c49420b..342f445 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -631,6 +631,7 @@ struct SettingsView {
+     github_token_set: bool,
+     vt_key_set: bool,
+     cvedetails_key_set: bool,
++    nvd_api_key_set: bool,
+     ai_auto: bool,
+     ai_auto_count: i64,
+     osv_ecosystems: Vec<String>,
+@@ -655,6 +656,7 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
+         github_token_set: !db::get_setting(&conn, "github_token").is_empty(),
+         vt_key_set: !db::get_setting(&conn, "vt_key").is_empty(),
+         cvedetails_key_set: !db::get_setting(&conn, "cvedetails_key").is_empty(),
++        nvd_api_key_set: !db::get_setting(&conn, "nvd_api_key").is_empty(),
+         ai_auto: db::get_setting(&conn, "ai_auto") != "0",
+         ai_auto_count: db::get_setting(&conn, "ai_auto_count").parse().unwrap_or(12),
+         osv_ecosystems: opts.osv,
+@@ -666,7 +668,7 @@ fn get_settings(state: State<'_, AppState>) -> Res<SettingsView> {
+ 
+ #[tauri::command]
+ fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Res<()> {
+-    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_base_url", "ai_key", "ui_lang", "github_token", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count", "vt_key", "cvedetails_key"];
++    const KEYS: &[&str] = &["ai_provider", "ai_model", "ai_base_url", "ai_key", "ui_lang", "github_token", "osv_ecosystems", "auto_sync_hours", "ai_auto", "ai_auto_count", "vt_key", "cvedetails_key", "nvd_api_key"];
+     if !KEYS.contains(&key.as_str()) {
+         return Err(format!("Unknown setting {key}"));
+     }
+@@ -753,21 +755,24 @@ fn data_dir() -> PathBuf {
+         .join("io.github.hacker2025998.cvedeck")
+ }
+ 
+-/// `cvedeck --sync [--full]`: headless sync with progress on stderr.
+-fn run_sync_cli(full: bool) -> i32 {
++/// `cvedeck --sync [--full] [--no-osv]`: headless sync with progress on stderr.
++fn run_sync_cli(full: bool, no_osv: bool) -> i32 {
+     let dir = data_dir();
+     if let Err(e) = std::fs::create_dir_all(&dir) {
+         eprintln!("cvedeck: cannot create {}: {e}", dir.display());
+         return 1;
+     }
+     let db_path = dir.join("cvedeck.db");
+-    let opts = match db::open(&db_path) {
++    let mut opts = match db::open(&db_path) {
+         Ok(c) => sync::options_from_settings(&c, full),
+         Err(e) => {
+             eprintln!("cvedeck: cannot open database: {e}");
+             return 1;
+         }
+     };
++    if no_osv {
++        opts.osv.clear();
++    }
+     let shared: sync::Shared = Arc::new(Mutex::new(sync::Status::default()));
+     let cancel = AtomicBool::new(false);
+     let last = Mutex::new((String::new(), std::time::Instant::now()));
+@@ -805,7 +810,9 @@ fn run_sync_cli(full: bool) -> i32 {
+ pub fn run() {
+     let args: Vec<String> = std::env::args().collect();
+     if args.iter().any(|a| a == "--sync") {
+-        std::process::exit(run_sync_cli(args.iter().any(|a| a == "--full")));
++        let full = args.iter().any(|a| a == "--full");
++        let no_osv = args.iter().any(|a| a == "--no-osv");
++        std::process::exit(run_sync_cli(full, no_osv));
+     }
+     if let Some(i) = args.iter().position(|a| a == "--versions") {
+         // cvedeck --versions <vendor> <product> [version]: print the version table
+@@ -831,6 +838,27 @@ pub fn run() {
+         let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+         return;
+     }
++    if let Some(i) = args.iter().position(|a| a == "--latest") {
++        // cvedeck --latest [N]: the newest vulnerabilities by publish date.
++        let c = db::open(&data_dir().join("cvedeck.db")).expect("open db");
++        let limit: i64 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(20).clamp(1, 200);
++        let rows = db::cards(
++            &c,
++            "WHERE v.published <> '' ORDER BY v.published DESC LIMIT ?1",
++            &[&limit],
++        )
++        .expect("latest");
++        for r in rows {
++            println!(
++                "{:<16} {:<10} {:<8} {}",
++                r.id,
++                &r.published[..r.published.len().min(10)],
++                r.severity,
++                r.title
++            );
++        }
++        return;
++    }
+ 
+     tauri::Builder::default()
+         .setup(|app| {
+diff --git a/src-tauri/src/sync.rs b/src-tauri/src/sync.rs
+index 9a0500a..7b9a67e 100644
+--- a/src-tauri/src/sync.rs
++++ b/src-tauri/src/sync.rs
+@@ -67,11 +67,24 @@ pub fn run(
+     emit: &(dyn Fn(&Status) + Send + Sync),
+ ) -> Result<()> {
+     std::fs::create_dir_all(cache)?;
+-    // Clean up stale partial downloads left by interrupted runs.
++    // Clean up stale partial downloads left by interrupted runs. Fresh ones are
++    // kept so a retry or the next sync can resume them (see Ctx::fetch).
+     if let Ok(entries) = std::fs::read_dir(cache) {
++        let now = std::time::SystemTime::now();
+         for entry in entries.flatten() {
+             let p = entry.path();
+-            if p.extension().and_then(|e| e.to_str()) == Some("part") {
++            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
++            if ext != "part" && ext != "meta" {
++                continue;
++            }
++            let stale = entry
++                .metadata()
++                .ok()
++                .and_then(|m| m.modified().ok())
++                .and_then(|t| now.duration_since(t).ok())
++                .map(|d| d.as_secs() > 7 * 24 * 3600)
++                .unwrap_or(true);
++            if stale {
+                 let _ = std::fs::remove_file(&p);
+             }
+         }
+diff --git a/src/css/app.css b/src/css/app.css
+index 1625e12..633987f 100644
+--- a/src/css/app.css
++++ b/src/css/app.css
+@@ -615,8 +615,8 @@ pre.code code { font: inherit; background: none; padding: 0; }
+ .tracks .ttl .th { width: 42px; height: 42px; border-radius: 6px; overflow: hidden; flex: none; }
+ .tracks .ttl .th svg { width: 100%; height: 100%; display: block; }
+ .tracks .ttl .tx { min-width: 0; }
+-.tracks .ttl b { display: block; font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 56vw; }
+-.tracks .ttl span { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; max-width: 56vw; }
++.tracks .ttl b { display: block; font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36vw; }
++.tracks .ttl span { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; max-width: 36vw; }
+ .tracks .ex { display: flex; gap: 6px; color: var(--text-3); }
+ .tracks .ex .i { width: 15px; height: 15px; }
+ .tracks .ex .on { color: var(--text); }
+diff --git a/src/js/i18n.js b/src/js/i18n.js
+index 76cf142..444ea31 100644
+--- a/src/js/i18n.js
++++ b/src/js/i18n.js
+@@ -54,6 +54,14 @@ const UI = {
+   vulnerabilities: "漏洞", "exploited in the wild": "已被在野利用", "with public exploit": "有公开利用",
+   "Never (manual only)": "从不（仅手动）", "3 hours": "3 小时", "6 hours": "6 小时", "12 hours": "12 小时", "1 day": "1 天", "3 days": "3 天", "7 days": "7 天",
+   categories: "分类", "critical severity": "严重级别", "highest exploit probability": "最高利用概率",
++  Latest: "最新", "Latest vulnerabilities": "最新漏洞", "Fresh from the feeds": "情报源最新",
++  "Last 24 hours": "最近 24 小时", "Last 7 days": "最近 7 天", "Last 30 days": "最近 30 天",
++  "Last 90 days": "最近 90 天", "Last year": "最近一年", "Any time": "不限时间",
++  "Newest CVEs and advisories by publish date.": "按发布日期排序的最新 CVE 与公告。",
++  "Newest entry in your library:": "库中最新条目：",
++  "Narrow by time window, severity or exploitation status.": "可按时间范围、严重级别或利用状态筛选。",
++  "Pick Recently updated to see what NVD changed most recently instead.": "选择「最近更新」可查看 NVD 最近修改的漏洞。",
++  "NVD API key (optional)": "NVD API 密钥（可选）", "NVD API key": "NVD API 密钥", "a key is saved": "已保存密钥",
+ };
+ const D = { ...ZH, ...EXTRA, ...UI };
+ export const t = (s) => (lang === "zh" ? (D[s] ?? s) : s);
+diff --git a/src/js/main.js b/src/js/main.js
+index 715855c..ad53fd5 100644
+--- a/src/js/main.js
++++ b/src/js/main.js
+@@ -3,6 +3,7 @@
+ import { html, raw, icon, invoke, listen, route, render, go, $, $$, store, loadSprite, loadCategories, fmtNum, fmtCompact, ago, esc, parseHash } from "./core.js";
+ import { cover, gradient } from "./ui.js";
+ import { home } from "./views/home.js";
++import { latest } from "./views/latest.js";
+ import { list, browse, category, search, library } from "./views/lists.js";
+ import { productsHub, productPage } from "./views/products.js";
+ import { initAsk, toggleAsk } from "./chat.js";
+@@ -50,6 +51,7 @@ function shell() {
+         <div class="brand"><div class="logo">${icon("lucide:shield-half", "l")}</div><div><b>CVEDeck</b><small>vulnerability library</small></div></div>
+         <nav class="nav" id="nav">
+           <a href="#/home" data-r="/home">${icon("lucide:house")}<span>Home</span></a>
++          <a href="#/latest" data-r="/latest">${icon("lucide:newspaper")}<span>Latest</span></a>
+           <a href="#/search" data-r="/search">${icon("lucide:search")}<span>Search</span></a>
+           <a href="#/browse" data-r="/browse">${icon("lucide:layout-grid")}<span>Browse</span><span class="count" id="n-cats"></span></a>
+           <a href="#/products" data-r="/products">${icon("lucide:boxes")}<span>Products & versions</span></a>
+@@ -186,6 +188,7 @@ async function boot() {
+   $("#n-cats").textContent = store.cats.length || "";
+ 
+   route(/^\/home$/, home);
++  route(/^\/latest$/, latest);
+   route(/^\/browse$/, browse);
+   route(/^\/products$/, productsHub);
+   route(/^\/learn$/, learnHome);
+diff --git a/src/js/ui.js b/src/js/ui.js
+index a83ec5b..1046ae6 100644
+--- a/src/js/ui.js
++++ b/src/js/ui.js
+@@ -186,6 +186,11 @@ export const SORTS = [
+   ["kev", "Recently exploited"], ["updated", "Recently updated"], ["old", "Oldest"],
+ ];
+ 
++export const TIME_WINDOWS = [
++  ["1", "Last 24 hours"], ["7", "Last 7 days"], ["30", "Last 30 days"],
++  ["90", "Last 90 days"], ["365", "Last year"],
++];
++
+ export function filterBar(f) {
+   const sev = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
+   const years = [];
+@@ -202,6 +207,7 @@ export function filterBar(f) {
+     <button class="chipf ${f.poc ? "on" : ""}" data-f="poc">${icon("si:github")}GitHub PoC</button>
+     <button class="chipf ${f.rce ? "on" : ""}" data-f="rce">${icon("lucide:terminal")}RCE</button>
+     <select class="chipf" data-f="year"><option value="">Any year</option>${years.map((y) => html`<option value="${y}" ${f.year == y ? "selected" : ""}>${y}</option>`)}</select>
++    <select class="chipf" data-f="since_days"><option value="">Any time</option>${TIME_WINDOWS.map(([v, l]) => html`<option value="${v}" ${String(f.since_days ?? "") === v ? "selected" : ""}>${l}</option>`)}</select>
+   </div>`;
+ }
+ 
+@@ -221,6 +227,7 @@ export function wireFilters(root, f, onChange) {
+     const s = e.target.closest("select.chipf");
+     if (!s) return;
+     if (s.dataset.f === "year") f.year = s.value ? Number(s.value) : null;
++    else if (s.dataset.f === "since_days") f.since_days = s.value ? Number(s.value) : null;
+     else f[s.dataset.f] = s.value;
+     onChange();
+   });
+diff --git a/src/js/views/latest.js b/src/js/views/latest.js
+new file mode 100644
+index 0000000..f5b9807
+--- /dev/null
++++ b/src/js/views/latest.js
+@@ -0,0 +1,41 @@
++// Latest vulnerabilities: newest by publish date, with time-window and severity filters.
++import { html, invoke, fmtNum, $, store } from "../core.js";
++import { infiniteTracks, filterBar, wireFilters, wireCards } from "../ui.js";
++
++export async function latest({ view, query }) {
++  const f = { sort: "new", since_days: 30 };
++  try {
++    const raw = query?.get?.("f");
++    if (raw) Object.assign(f, JSON.parse(raw));
++  } catch {}
++  view.className = "view";
++  const newest = store.stats?.newest ? String(store.stats.newest).slice(0, 10) : "";
++  view.innerHTML = String(html`
++    <div style="padding:10px 0 4px">
++      <div class="eyebrow">Fresh from the feeds</div>
++      <h1 class="h-xl" style="font-size:44px">Latest vulnerabilities</h1>
++      <p class="lead" style="margin-top:8px">
++        <span>Newest CVEs and advisories by publish date.</span>
++        ${newest ? html` <span>Newest entry in your library:</span> <b class="mono">${newest}</b>.` : ""}
++        <span>Narrow by time window, severity or exploitation status.</span>
++        <span>Pick Recently updated to see what NVD changed most recently instead.</span>
++      </p>
++      <div class="muted" id="lt-total" style="margin-top:6px">&nbsp;</div>
++    </div>
++    <div id="lt-f">${filterBar(f)}</div>
++    <div id="lt-t"></div>`);
++
++  const load = () =>
++    infiniteTracks($("#lt-t", view), (offset, limit) => invoke("list", { filters: f, offset, limit }), {
++      onTotal: (t) => {
++        $("#lt-total", view).textContent = `${fmtNum(t)} vulnerabilities`;
++      },
++    });
++
++  wireFilters($("#lt-f", view), f, () => {
++    history.replaceState(null, "", `#/latest?f=${encodeURIComponent(JSON.stringify(f))}`);
++    load();
++  });
++  wireCards($("#lt-t", view));
++  await load();
++}
+diff --git a/src/js/views/settings.js b/src/js/views/settings.js
+index d2aca23..0c2d6cc 100644
+--- a/src/js/views/settings.js
++++ b/src/js/views/settings.js
+@@ -44,6 +44,10 @@ export async function settings({ view }) {
+           <p class="faint" style="font-size:12px;margin-top:10px">The key stays in your local database and is only sent to the provider you choose — for Custom, to the endpoint above.
+             Ask CVEDeck needs tool calling: use <span class="mono">deepseek-chat</span> for DeepSeek, or a tool-capable model for Custom.</p>
+         </div>
++        <div class="box"><h3>${icon("lucide:key-round")}NVD API key (optional)</h3>
++          <p class="desc s">Incremental syncs use the NVD API 2.0 to pick up newly published or updated CVEs. NVD allows 5 requests per 30 s without a key and 50 with one; a free key (nvd.nist.gov → API key) makes the sync much faster.</p>
++          <div style="display:flex;gap:8px"><input class="input" id="s-nvd" type="password" style="flex:1" placeholder="${s.nvd_api_key_set ? "a key is saved" : "NVD API key"}"><button class="btn" data-key="nvd_api_key" data-in="s-nvd">Save</button></div>
++        </div>
+         <div class="box"><h3>${icon("si:github")}GitHub token (optional)</h3>
+           <p class="desc s">Live PoC search uses GitHub's API: 10 searches/minute without a token, 30 with one. A fine-grained token with no permissions is enough.</p>
+           <div style="display:flex;gap:8px"><input class="input" id="s-gh" type="password" style="flex:1" placeholder="${s.github_token_set ? "a token is saved" : "github_pat_…"}"><button class="btn" id="s-gh-save">Save</button></div>

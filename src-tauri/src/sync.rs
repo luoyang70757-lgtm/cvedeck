@@ -67,11 +67,24 @@ pub fn run(
     emit: &(dyn Fn(&Status) + Send + Sync),
 ) -> Result<()> {
     std::fs::create_dir_all(cache)?;
-    // Clean up stale partial downloads left by interrupted runs.
+    // Clean up stale partial downloads left by interrupted runs. Fresh ones are
+    // kept so a retry or the next sync can resume them (see Ctx::fetch).
     if let Ok(entries) = std::fs::read_dir(cache) {
+        let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("part") {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext != "part" && ext != "meta" {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .map(|d| d.as_secs() > 7 * 24 * 3600)
+                .unwrap_or(true);
+            if stale {
                 let _ = std::fs::remove_file(&p);
             }
         }

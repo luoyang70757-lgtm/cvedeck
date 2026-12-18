@@ -34,6 +34,7 @@ CVEDeck downloads the world's public vulnerability intelligence into a local SQL
 | | |
 |---|---|
 | **Vulnerabilities** | Full NIST NVD history (CVSS, CWE, CPE version ranges, references), OSV / GitHub Advisory Database (17 ecosystems: PyPI, npm, Go, crates.io, Maven, Packagist, RubyGems, NuGet…) |
+| **Latest** | A dedicated **Latest** page (sidebar → Latest): newest CVEs by publish date, with last 24 h / 7 / 30 / 90 days / year windows, severity, KEV and exploit filters and infinite scroll. Terminal: `cvedeck --latest 20` |
 | **Exploited in the wild** | CISA KEV (dates, required action, ransomware use), FIRST EPSS exploit probability + 30-day history |
 | **Exploits** | Exploit-DB (source viewer with syntax highlighting, screenshots), Metasploit modules (exact `msfconsole` commands), nuclei templates (scan commands), GitHub PoCs (nomi-sec index + live search) |
 | **Practice** | Vulhub docker-compose labs per CVE (`docker compose up -d` + write-up reader), labs per category from TryHackMe, Hack The Box, PortSwigger, Root-Me, pwn.college… |
@@ -74,7 +75,9 @@ On first launch CVEDeck downloads everything: roughly 1 GB of feeds and 20–40 
 ```bash
 cvedeck --sync          # headless sync (cron/systemd friendly)
 cvedeck --sync --full   # re-import the full NVD history
+cvedeck --sync --no-osv # skip the large OSV package archives (fast sync)
 cvedeck --reindex       # rebuild categories, titles and search index
+cvedeck --latest 20     # the newest CVEs by publish date
 cvedeck --versions php php 8.1.2   # vulnerabilities affecting one version, in the terminal
 ```
 
@@ -91,7 +94,8 @@ cvedeck --versions php php 8.1.2   # vulnerabilities affecting one version, in t
 
 - **NVD incremental sync uses the NVD API 2.0:** regular syncs query `https://services.nvd.nist.gov/rest/json/cves/2.0` by `lastModStartDate` / `lastModEndDate` (windows of up to 120 days, paginated 2000 at a time) so newly published or updated CVEs are picked up without waiting for the static feed files. The last successful watermark is stored in the `nvd_api_last` setting (on first run after upgrading it starts from the newest NVD `modified` timestamp already in the database). Rate limits: 5 requests / 30 s without a key, 50 / 30 s with a free NVD API key (Settings → NVD API key, optional).
 - **Full corpus load still uses bulk feeds:** first run, `nvd_full_done` reset, or `--full` / **Full rebuild** stream the official yearly `nvdcve-2.0-YYYY.json.gz` + `modified` feeds (tracked by `nvd_full_done`), which is much cheaper for ~400k CVEs. A normal sync automatically switches to full if the NVD corpus is missing or has fewer than 1000 rows.
-- **HTTP caching per feed:** each feed source is cached by URL in the app data directory. Requests send `If-None-Match` / `If-Modified-Since`; an HTTP 304 (or unchanged ETag) skips the download and parse entirely. Failed downloads retry up to 4 times with backoff, downloads go to a `.part` file and are renamed atomically, and stale `.part` files are cleaned on the next start.
+- **HTTP caching per feed:** each feed source is cached by URL in the app data directory. Requests send `If-None-Match` / `If-Modified-Since`; an HTTP 304 (or unchanged ETag) skips the download and parse entirely. Failed downloads retry up to 4 times with backoff, downloads go to a `.part` file and are renamed atomically, and stale `.part` files (older than 7 days) are cleaned on the next start.
+- **Resumable downloads:** an interrupted download keeps its `.part` file and the response validator in `.part.meta`; the next retry or sync sends `Range` + `If-Range`, so a large OSV archive (npm is ~220 MB) resumes where it stopped instead of restarting from zero. If the file changed meanwhile, the server returns the full body and the partial file is overwritten.
 - **Sources are independent:** NVD (API 2.0 incremental + yearly feeds for full loads), OSV (one archive per ecosystem, only changed package rows are upserted and removed rows deleted), EPSS (daily), CISA KEV, Exploit-DB, Metasploit, Nuclei, PoC-in-GitHub, MITRE CWE/CAPEC, ATT&CK and Vulhub each update on their own schedule/cache state.
 - **Indexing is incremental:** database triggers mark upserted rows in `vuln_dirty` / `vuln_signal` / `vuln_counts`; the finalize step re-classifies, re-counts and updates full-text search only for those rows. If nothing is dirty and the CPE signature is unchanged, the indexing step is skipped as "up to date". A full index rebuild happens only with `cvedeck --reindex` (or when forced / the CPE signature changes).
 - **AI write-ups** (optional, requires an API key): after a sync, new KEV entries and fresh critical/exploited CVEs are queued for automatic write-ups.

@@ -641,6 +641,7 @@ pub struct Filters {
     pub rce: bool,
     pub year: Option<i32>,
     pub min_epss: Option<f64>,
+    pub since_days: Option<i64>, // published within the last N days
     pub category: Option<String>,
     pub sort: String,          // new | heat | cvss | epss | kev | updated | id
 }
@@ -698,6 +699,13 @@ pub fn filter_sql(
     if let Some(e) = f.min_epss {
         args.push(Box::new(e));
         w.push(format!("v.epss >= ?{}", args.len()));
+    }
+    if let Some(d) = f.since_days.filter(|d| *d > 0) {
+        args.push(Box::new(d.to_string()));
+        w.push(format!(
+            "v.published >= date('now', '-' || ?{} || ' days')",
+            args.len()
+        ));
     }
     if w.is_empty() {
         String::new()
@@ -1234,4 +1242,69 @@ pub fn attack_for(conn: &Connection, id: &str, cwes: &[String]) -> Result<Vec<Va
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_triggers_target_existing_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "index:triggers_v"), "5");
+        conn.execute("INSERT INTO vulns (id) VALUES ('CVE-2026-0001')", []).unwrap();
+        conn.execute("UPDATE vulns SET aliases = 'GHSA-test-0001' WHERE id = 'CVE-2026-0001'", []).unwrap();
+        let dirty: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vuln_dirty", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(dirty, 1, "an UPDATE must be recorded in vuln_dirty");
+        conn.execute("UPDATE vulns SET epss = 0.42 WHERE id = 'CVE-2026-0001'", []).unwrap();
+        let signal: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vuln_signal", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(signal, 1, "ranking-only changes go to vuln_signal");
+    }
+
+    #[test]
+    fn triggers_are_recreated_when_version_changes() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        // Simulate a database written by the older build: drop the trigger and
+        // reset the version; init must recreate it with the fixed table name.
+        set_setting(&conn, "index:triggers_v", "4").unwrap();
+        conn.execute("DROP TRIGGER IF EXISTS vulns_dirty_au", []).unwrap();
+        init(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "index:triggers_v"), "5");
+        let sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE name = 'vulns_dirty_au'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sql.contains("INSERT INTO vuln_dirty"), "trigger must target vuln_dirty");
+        assert!(!sql.contains("INSERT INTO vulns_dirty"), "the old misspelled table must be gone");
+    }
+
+    #[test]
+    fn since_days_filter_limits_by_publish_date() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO vulns (id, published) VALUES ('CVE-2020-0001', '2020-01-01T00:00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vulns (id, published) VALUES ('CVE-2026-0002', '2026-12-14T00:00:00')",
+            [],
+        )
+        .unwrap();
+        let recent = Filters {
+            since_days: Some(30),
+            ..Default::default()
+        };
+        let (_rows, total) = list(&conn, &recent, 0, 10).unwrap();
+        assert_eq!(total, 1, "only the recent vulnerability matches the window");
+        let all = Filters::default();
+        let (_rows, total) = list(&conn, &all, 0, 10).unwrap();
+        assert_eq!(total, 2);
+    }
 }

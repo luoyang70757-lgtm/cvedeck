@@ -54,6 +54,13 @@ const UI = {
   vulnerabilities: "漏洞", "exploited in the wild": "已被在野利用", "with public exploit": "有公开利用",
   "Never (manual only)": "从不（仅手动）", "3 hours": "3 小时", "6 hours": "6 小时", "12 hours": "12 小时", "1 day": "1 天", "3 days": "3 天", "7 days": "7 天",
   categories: "分类", "critical severity": "严重级别", "highest exploit probability": "最高利用概率",
+  Latest: "最新", "Latest vulnerabilities": "最新漏洞", "Fresh from the feeds": "情报源最新",
+  "Last 24 hours": "最近 24 小时", "Last 7 days": "最近 7 天", "Last 30 days": "最近 30 天",
+  "Last 90 days": "最近 90 天", "Last year": "最近一年", "Any time": "不限时间",
+  "Newest CVEs and advisories by publish date.": "按发布日期排序的最新 CVE 与公告。",
+  "Newest entry in your library:": "库中最新条目：",
+  "Narrow by time window, severity or exploitation status.": "可按时间范围、严重级别或利用状态筛选。",
+  "Pick Recently updated to see what NVD changed most recently instead.": "选择「最近更新」可查看 NVD 最近修改的漏洞。",
   "NVD API key (optional)": "NVD API 密钥（可选）", "NVD API key": "NVD API 密钥", "a key is saved": "已保存密钥",
 };
 const D = { ...ZH, ...EXTRA, ...UI };

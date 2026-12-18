@@ -186,6 +186,11 @@ export const SORTS = [
   ["kev", "Recently exploited"], ["updated", "Recently updated"], ["old", "Oldest"],
 ];
 
+export const TIME_WINDOWS = [
+  ["1", "Last 24 hours"], ["7", "Last 7 days"], ["30", "Last 30 days"],
+  ["90", "Last 90 days"], ["365", "Last year"],
+];
+
 export function filterBar(f) {
   const sev = ["CRITICAL", "HIGH", "MEDIUM", "LOW"];
   const years = [];
@@ -202,6 +207,7 @@ export function filterBar(f) {
     <button class="chipf ${f.poc ? "on" : ""}" data-f="poc">${icon("si:github")}GitHub PoC</button>
     <button class="chipf ${f.rce ? "on" : ""}" data-f="rce">${icon("lucide:terminal")}RCE</button>
     <select class="chipf" data-f="year"><option value="">Any year</option>${years.map((y) => html`<option value="${y}" ${f.year == y ? "selected" : ""}>${y}</option>`)}</select>
+    <select class="chipf" data-f="since_days"><option value="">Any time</option>${TIME_WINDOWS.map(([v, l]) => html`<option value="${v}" ${String(f.since_days ?? "") === v ? "selected" : ""}>${l}</option>`)}</select>
   </div>`;
 }
 
@@ -221,6 +227,7 @@ export function wireFilters(root, f, onChange) {
     const s = e.target.closest("select.chipf");
     if (!s) return;
     if (s.dataset.f === "year") f.year = s.value ? Number(s.value) : null;
+    else if (s.dataset.f === "since_days") f.since_days = s.value ? Number(s.value) : null;
     else f[s.dataset.f] = s.value;
     onChange();
   });

@@ -58,6 +58,13 @@ impl<'a> Ctx<'a> {
     /// Download `url` into the cache. Returns `Some(path)` when there is new
     /// content to import, `None` when the server says it has not changed and
     /// we already imported it (HTTP 304 / same ETag).
+    ///
+    /// Interrupted downloads are resumable: the bytes go to `<name>.part` and
+    /// the validator of the in-progress response is stored next to it in
+    /// `<name>.part.meta`. The next attempt (or the next sync run) sends
+    /// `Range` + `If-Range`, so a 224 MB OSV archive restarts where it stopped
+    /// instead of from zero. If the file changed meanwhile, `If-Range` fails and
+    /// the server returns the full body, which overwrites the partial file.
     pub fn fetch(&self, url: &str, stage: &str, label: &str) -> Result<Option<PathBuf>> {
         let name: String = url
             .trim_start_matches("https://")
@@ -65,38 +72,87 @@ impl<'a> Ctx<'a> {
             .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
             .collect();
         let path = self.cache.join(name);
+        let part = path.with_extension("part");
+        let part_meta = path.with_extension("part.meta");
         let (etag, lm) = crate::db::feed_meta(self.conn, url);
         let have = path.exists();
         let url_s = url.to_string();
         let mut last_err = String::new();
+        if self.force {
+            // Full rebuilds never resume old bytes.
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&part_meta);
+        }
         for attempt in 1..=4u64 {
             if self.cancelled() {
                 return Err(anyhow!("cancelled"));
             }
+            let plen = if self.force {
+                0
+            } else {
+                std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
+            };
+            let (petag, _plm) = if plen > 0 {
+                std::fs::read_to_string(&part_meta)
+                    .ok()
+                    .map(|s| {
+                        let mut it = s.lines();
+                        (it.next().unwrap_or("").to_string(), it.next().unwrap_or("").to_string())
+                    })
+                    .unwrap_or_default()
+            } else {
+                (String::new(), String::new())
+            };
+            let resuming = plen > 0 && !petag.is_empty();
+            let etag_c = etag.clone();
+            let lm_c = lm.clone();
+            let part_c = part.clone();
+            let part_meta_c = part_meta.clone();
+            let path_c = path.clone();
+            let url_c = url_s.clone();
+            let label_c = label.to_string();
             let res: Result<Option<(String, String)>> = self.rt.block_on(async {
-                let mut req = self.http.get(&url_s);
-                if have && !self.force {
-                    if !etag.is_empty() {
-                        req = req.header("If-None-Match", &etag);
+                let mut req = self.http.get(&url_c);
+                if have && !self.force && !resuming {
+                    if !etag_c.is_empty() {
+                        req = req.header("If-None-Match", &etag_c);
                     }
-                    if !lm.is_empty() {
-                        req = req.header("If-Modified-Since", &lm);
+                    if !lm_c.is_empty() {
+                        req = req.header("If-Modified-Since", &lm_c);
                     }
+                }
+                if resuming {
+                    req = req.header("Range", format!("bytes={plen}-"));
+                    req = req.header("If-Range", &petag);
                 }
                 let mut resp = req.send().await?;
                 let status = resp.status();
                 if status == reqwest::StatusCode::NOT_MODIFIED {
                     return Ok(None);
                 }
+                if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                    let _ = std::fs::remove_file(&part_c);
+                    let _ = std::fs::remove_file(&part_meta_c);
+                    return Err(anyhow!("HTTP 416 (partial download out of date)"));
+                }
                 if !status.is_success() {
                     return Err(anyhow!("HTTP {status}"));
                 }
+                let appending = resuming && status == reqwest::StatusCode::PARTIAL_CONTENT;
                 let new_etag = header(&resp, "etag");
                 let new_lm = header(&resp, "last-modified");
-                let total = resp.content_length().unwrap_or(0) as f64;
-                let tmp = path.with_extension("part");
-                let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
-                let mut got = 0f64;
+                let start_off = if appending { plen } else { 0 };
+                // Record the validator before streaming, so a crash mid-download
+                // leaves enough state to resume with If-Range later.
+                let _ = std::fs::write(&part_meta_c, format!("{new_etag}\n{new_lm}\n"));
+                let clen = resp.content_length().unwrap_or(0);
+                let total = if clen > 0 { (start_off + clen) as f64 } else { 0.0 };
+                let mut f = std::io::BufWriter::new(if appending {
+                    std::fs::OpenOptions::new().append(true).open(&part_c)?
+                } else {
+                    std::fs::File::create(&part_c)?
+                });
+                let mut got = start_off as f64;
                 let mut last_tick = std::time::Instant::now();
                 while let Some(chunk) = resp.chunk().await? {
                     f.write_all(&chunk)?;
@@ -105,9 +161,9 @@ impl<'a> Ctx<'a> {
                         last_tick = std::time::Instant::now();
                         let mb = got / 1_048_576.0;
                         let detail = if total > 0.0 {
-                            format!("{label} — downloading {mb:.1} / {:.1} MB", total / 1_048_576.0)
+                            format!("{label_c} — downloading {mb:.1} / {:.1} MB", total / 1_048_576.0)
                         } else {
-                            format!("{label} — downloading {mb:.1} MB")
+                            format!("{label_c} — downloading {mb:.1} MB")
                         };
                         (self.progress)(stage, &detail, if total > 0.0 { got / total } else { -1.0 });
                     }
@@ -117,7 +173,8 @@ impl<'a> Ctx<'a> {
                 }
                 f.flush()?;
                 drop(f);
-                std::fs::rename(&tmp, &path)?;
+                std::fs::rename(&part_c, &path_c)?;
+                let _ = std::fs::remove_file(&part_meta_c);
                 Ok(Some((new_etag, new_lm)))
             });
             match res {
@@ -131,7 +188,8 @@ impl<'a> Ctx<'a> {
                     return Ok(Some(path));
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(path.with_extension("part"));
+                    // Keep the partial file (and its validator) for the next
+                    // attempt or run; only 416 removed it above.
                     last_err = e.to_string();
                     if last_err == "cancelled" {
                         return Err(e);

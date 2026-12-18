@@ -486,8 +486,13 @@ fn parse_utc(s: &str) -> Option<DateTime<Utc>> {
         return Some(d.with_timezone(&Utc));
     }
     let head: String = s.chars().take(19).collect();
-    let n = NaiveDateTime::parse_from_str(&head, "%Y-%m-%dT%H:%M:%S").ok()?;
-    Some(Utc.from_utc_datetime(&n))
+    if let Ok(n) = NaiveDateTime::parse_from_str(&head, "%Y-%m-%dT%H:%M:%S") {
+        return Some(Utc.from_utc_datetime(&n));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(&s.chars().take(10).collect::<String>(), "%Y-%m-%d") {
+        return Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?));
+    }
+    None
 }
 
 fn api_date(dt: DateTime<Utc>) -> String {
@@ -568,9 +573,22 @@ fn api_request(
     Err(anyhow::anyhow!("NVD API: {last_err}"))
 }
 
+/// Split `start..now` into non-overlapping windows of at most
+/// `API_WINDOW_DAYS` (the API rejects longer `lastMod` ranges).
+fn api_windows(start: DateTime<Utc>, now: DateTime<Utc>) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut out = Vec::new();
+    let mut cur = start;
+    while cur < now {
+        let end = std::cmp::min(cur + ChronoDuration::days(API_WINDOW_DAYS), now);
+        out.push((cur, end));
+        cur = end;
+    }
+    out
+}
+
 /// Incremental sync through the NVD API 2.0: fetch CVEs modified since the
 /// last successful API run (or since the newest NVD row we already have),
-/// in windows of at most 120 days, following `startIndex` pagination.
+/// in windows of at most 119 days, following `startIndex` pagination.
 fn sync_api(ctx: &Ctx) -> Result<usize> {
     let key = db::get_setting(ctx.conn, "nvd_api_key");
     let min_interval = if key.is_empty() {
@@ -596,11 +614,10 @@ fn sync_api(ctx: &Ctx) -> Result<usize> {
     }
     let mut last_req: Option<std::time::Instant> = None;
     let mut total = 0usize;
-    while cur < now {
+    for (cur, end) in api_windows(cur, now) {
         if ctx.cancelled() {
             return Err(anyhow::anyhow!("cancelled"));
         }
-        let end = std::cmp::min(cur + ChronoDuration::days(API_WINDOW_DAYS), now);
         let start_s = api_date(cur);
         let end_s = api_date(end);
         let mut start_index: i64 = 0;
@@ -649,7 +666,6 @@ fn sync_api(ctx: &Ctx) -> Result<usize> {
                 break;
             }
         }
-        cur = end;
     }
     let _ = db::set_setting(ctx.conn, "nvd_api_last", &now.to_rfc3339());
     let detail = if total == 0 {
@@ -668,5 +684,48 @@ pub fn sync(ctx: &Ctx, full: bool) -> Result<usize> {
         sync_feeds(ctx)
     } else {
         sync_api(ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_utc_accepts_api_and_db_formats() {
+        let t = parse_utc("2026-12-10T14:18:25.143+00:00").unwrap();
+        assert_eq!(t.format("%Y-%m-%dT%H:%M:%S").to_string(), "2026-12-10T14:18:25");
+        let t2 = parse_utc("2026-12-10T14:18:25").unwrap();
+        assert_eq!(
+            t.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            t2.format("%Y-%m-%dT%H:%M:%S").to_string()
+        );
+        let t3 = parse_utc("2026-12-10").unwrap();
+        assert_eq!(t3.format("%Y-%m-%d").to_string(), "2026-12-10");
+        assert!(parse_utc("").is_none());
+        assert!(parse_utc("not a date").is_none());
+    }
+
+    #[test]
+    fn api_windows_cover_the_requested_range_without_overflow() {
+        let now = Utc::now();
+        let start = now - ChronoDuration::days(300);
+        let windows = api_windows(start, now);
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows.first().unwrap().0, start);
+        assert_eq!(windows.last().unwrap().1, now);
+        for (a, b) in &windows {
+            assert!(*b - *a <= ChronoDuration::days(API_WINDOW_DAYS));
+            assert!(b > a);
+        }
+        let covered: i64 = windows.iter().map(|(a, b)| (*b - *a).num_days()).sum();
+        assert_eq!(covered, 300);
+    }
+
+    #[test]
+    fn api_dates_are_utc_with_offset() {
+        let t = parse_utc("2026-12-10T14:18:25Z").unwrap();
+        let s = api_date(t);
+        assert_eq!(s, "2026-12-10T14:18:25.000+00:00");
     }
 }

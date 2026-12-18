@@ -755,21 +755,24 @@ fn data_dir() -> PathBuf {
         .join("io.github.hacker2025998.cvedeck")
 }
 
-/// `cvedeck --sync [--full]`: headless sync with progress on stderr.
-fn run_sync_cli(full: bool) -> i32 {
+/// `cvedeck --sync [--full] [--no-osv]`: headless sync with progress on stderr.
+fn run_sync_cli(full: bool, no_osv: bool) -> i32 {
     let dir = data_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("cvedeck: cannot create {}: {e}", dir.display());
         return 1;
     }
     let db_path = dir.join("cvedeck.db");
-    let opts = match db::open(&db_path) {
+    let mut opts = match db::open(&db_path) {
         Ok(c) => sync::options_from_settings(&c, full),
         Err(e) => {
             eprintln!("cvedeck: cannot open database: {e}");
             return 1;
         }
     };
+    if no_osv {
+        opts.osv.clear();
+    }
     let shared: sync::Shared = Arc::new(Mutex::new(sync::Status::default()));
     let cancel = AtomicBool::new(false);
     let last = Mutex::new((String::new(), std::time::Instant::now()));
@@ -807,7 +810,9 @@ fn run_sync_cli(full: bool) -> i32 {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--sync") {
-        std::process::exit(run_sync_cli(args.iter().any(|a| a == "--full")));
+        let full = args.iter().any(|a| a == "--full");
+        let no_osv = args.iter().any(|a| a == "--no-osv");
+        std::process::exit(run_sync_cli(full, no_osv));
     }
     if let Some(i) = args.iter().position(|a| a == "--versions") {
         // cvedeck --versions <vendor> <product> [version]: print the version table
@@ -831,6 +836,27 @@ pub fn run() {
         let p = |s: &str, d: &str, f: f64| eprintln!("{s} {d} {:.0}%", f * 100.0);
         sync::reindex(&c, &p).expect("reindex");
         let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--latest") {
+        // cvedeck --latest [N]: the newest vulnerabilities by publish date.
+        let c = db::open(&data_dir().join("cvedeck.db")).expect("open db");
+        let limit: i64 = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(20).clamp(1, 200);
+        let rows = db::cards(
+            &c,
+            "WHERE v.published <> '' ORDER BY v.published DESC LIMIT ?1",
+            &[&limit],
+        )
+        .expect("latest");
+        for r in rows {
+            println!(
+                "{:<16} {:<10} {:<8} {}",
+                r.id,
+                &r.published[..r.published.len().min(10)],
+                r.severity,
+                r.title
+            );
+        }
         return;
     }
 
