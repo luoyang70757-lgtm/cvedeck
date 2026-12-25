@@ -31,7 +31,7 @@ use rusqlite::Connection;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const UA: &str = "CVEDeck/0.2 (open-source vulnerability library)";
+pub const UA: &str = "CVEDeck/0.3 (open-source vulnerability library)";
 
 /// Stable cache file name for a feed URL.
 fn cache_name(url: &str) -> String {
@@ -200,7 +200,7 @@ impl<'a> Ctx<'a> {
                         let _ = std::fs::remove_file(&path);
                         return Ok(None);
                     }
-                    self.pending_meta(url, &e, &l);
+                    self.pending_meta(url, &e, &l, &path);
                     return Ok(Some(path));
                 }
                 Err(e) => {
@@ -222,17 +222,17 @@ impl<'a> Ctx<'a> {
 
     /// The ETag is only recorded once the import succeeded (see `commit_meta`),
     /// so a crash mid-import makes the next sync import again.
-    fn pending_meta(&self, url: &str, etag: &str, lm: &str) {
-        PENDING.with(|p| p.borrow_mut().push((url.to_string(), etag.to_string(), lm.to_string())));
+    fn pending_meta(&self, url: &str, etag: &str, lm: &str, path: &Path) {
+        PENDING.with(|p| p.borrow_mut().push((url.to_string(), etag.to_string(), lm.to_string(), path.to_path_buf())));
     }
 
     pub fn commit_meta(&self) {
         PENDING.with(|p| {
-            for (u, e, l) in p.borrow_mut().drain(..) {
+            for (u, e, l, path) in p.borrow_mut().drain(..) {
                 if crate::db::set_feed_meta(self.conn, &u, &e, &l).is_ok() {
                     // The archive was imported successfully; only the
                     // validators are needed for the next conditional request.
-                    let _ = std::fs::remove_file(cache_path(&self.cache, &u));
+                    let _ = std::fs::remove_file(path);
                 }
             }
         });
@@ -240,17 +240,18 @@ impl<'a> Ctx<'a> {
 
     pub fn discard_meta(&self) {
         PENDING.with(|p| {
-            for (u, _, _) in p.borrow_mut().drain(..) {
+            for (u, _, _, path) in p.borrow_mut().drain(..) {
                 // An import that failed or was cancelled leaves bytes that can
                 // not be validated next time; drop them so they do not pile up.
-                let _ = std::fs::remove_file(cache_path(&self.cache, &u));
+                let _ = std::fs::remove_file(path);
+                let _ = u;
             }
         });
     }
 }
 
 thread_local! {
-    static PENDING: std::cell::RefCell<Vec<(String, String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING: std::cell::RefCell<Vec<(String, String, String, PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn header(resp: &reqwest::Response, name: &str) -> String {
@@ -414,7 +415,7 @@ mod tests {
         let url = "https://example.com/feed.json";
         let p = cache_path(&cache, url);
         std::fs::write(&p, b"data").unwrap();
-        ctx.pending_meta(url, "etag-1", "lm-1");
+        ctx.pending_meta(url, "etag-1", "lm-1", &p);
         ctx.commit_meta();
         assert!(!p.exists(), "an imported archive must not stay on disk");
         assert_eq!(crate::db::feed_meta(&conn, url), ("etag-1".into(), "lm-1".into()));
@@ -422,7 +423,7 @@ mod tests {
         let url2 = "https://example.com/other.json";
         let p2 = cache_path(&cache, url2);
         std::fs::write(&p2, b"data").unwrap();
-        ctx.pending_meta(url2, "etag-2", "lm-2");
+        ctx.pending_meta(url2, "etag-2", "lm-2", &p2);
         ctx.discard_meta();
         assert!(!p2.exists(), "a failed import archive must not stay on disk");
         assert_eq!(crate::db::feed_meta(&conn, url2), (String::new(), String::new()));

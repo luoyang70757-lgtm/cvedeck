@@ -4,8 +4,10 @@ mod ai;
 mod db;
 mod enrich;
 mod feeds;
+mod patch;
 mod playbook;
 mod secrets;
+mod snapshot;
 mod sync;
 mod taxonomy;
 mod versions;
@@ -159,6 +161,9 @@ fn home_compute(conn: &Connection) -> anyhow::Result<Value> {
     push(shelf(&conn, "trending", "Trending now", "Highest exploitation probability (EPSS) among vulnerabilities published in the last 120 days", "cards",
         json!({"sort": "epss", "min_epss": 0.01}),
         "WHERE v.published >= date('now','-120 day') AND v.epss IS NOT NULL ORDER BY v.epss DESC LIMIT ?1", &[&lim]));
+    push(shelf(&conn, "fix", "Read the fix", "Recent vulnerabilities whose patch is public: compare the vulnerable code with the corrected one", "cards",
+        json!({"fix": true, "sort": "heat"}),
+        "WHERE v.n_fix > 0 AND v.published >= date('now','-365 day') ORDER BY v.heat DESC LIMIT ?1", &[&lim]));
     push(shelf(&conn, "critical", "Critical this month", "CVSS 9.0+ published in the last 30 days, hottest first", "cards",
         json!({"severity": ["CRITICAL"], "sort": "heat"}),
         "WHERE v.severity = 'CRITICAL' AND v.published >= date('now','-30 day') ORDER BY v.heat DESC LIMIT ?1", &[&lim]));
@@ -357,6 +362,7 @@ fn vuln(state: State<'_, AppState>, id: String) -> Res<Value> {
     let _ = db::touch_history(&conn, &id);
     let exploits = db::exploits_for(&conn, &id).map_err(err)?;
     let packages = db::packages_for(&conn, &id).map_err(err)?;
+    let fixes = db::fixes_for(&conn, &id).map_err(err)?;
     let mut cwes = Vec::new();
     for c in &full.cwes {
         if let Some(n) = c.strip_prefix("CWE-").and_then(|n| n.parse::<i64>().ok()) {
@@ -430,6 +436,7 @@ fn vuln(state: State<'_, AppState>, id: String) -> Res<Value> {
         "cpe_products": cpe_products,
         "exploits": exploits,
         "packages": packages,
+        "fixes": fixes,
         "cwes": cwes,
         "categories": cats,
         "tools": tools,
@@ -517,6 +524,46 @@ async fn source_code(state: State<'_, AppState>, url: String) -> Res<String> {
     Ok(text)
 }
 
+/// The patch itself, parsed. `raw` must be one of the fixes recorded for this
+/// vulnerability. A published commit never changes, so it is cached for good.
+#[tauri::command]
+async fn fix_diff(state: State<'_, AppState>, id: String, raw: String) -> Res<Value> {
+    let key = format!("fix:{raw}");
+    {
+        let conn = state.db.lock().map_err(err)?;
+        if !db::fixes_for(&conn, &id).map_err(err)?.iter().any(|f| f.raw == raw) {
+            return Err("This patch is not linked to the vulnerability".into());
+        }
+        if let Some(v) = db::enrich_get(&conn, &key, "fix", i64::MAX / 2) {
+            return Ok(v);
+        }
+    }
+    let c = reqwest::Client::builder()
+        .user_agent(feeds::UA)
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(err)?;
+    let mut resp = c.get(&raw).send().await.map_err(err)?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(b) = resp.chunk().await.map_err(err)? {
+        buf.extend_from_slice(&b);
+        if buf.len() > 4_000_000 {
+            break;
+        }
+    }
+    let parsed = patch::parse(&String::from_utf8_lossy(&buf));
+    if parsed.files.is_empty() {
+        return Err("The project did not return a readable patch".into());
+    }
+    let v = serde_json::to_value(&parsed).map_err(err)?;
+    let conn = state.db.lock().map_err(err)?;
+    let _ = db::enrich_put(&conn, &key, "fix", &v);
+    Ok(v)
+}
+
 #[tauri::command(async)]
 fn save_note(state: State<'_, AppState>, id: String, body: String) -> Res<()> {
     let conn = state.db.lock().map_err(err)?;
@@ -577,9 +624,25 @@ fn start_sync(app: &tauri::AppHandle, full: bool) -> Res<()> {
                 *t = std::time::Instant::now();
                 let _ = app2.emit("sync", s);
             };
-            if let Err(e) = sync::run(&db_path, &cache, opts, &shared, &cancel, &emit) {
-                // A run that died early (no network, killed feed) must not look like an
-                // attempt, otherwise the stale check would skip retrying for `auto_sync_hours`.
+            // The window holds its own connection: close it, swap the file, reopen.
+            let swap = |staged: &std::path::Path| -> anyhow::Result<()> {
+                let st = app2.state::<AppState>();
+                {
+                    let mut live = st.db.lock().map_err(|_| anyhow::anyhow!("database lock"))?;
+                    *live = Connection::open_in_memory()?;
+                    let r = snapshot::install(staged, &db_path);
+                    *live = db::open(&db_path)?;
+                    r?;
+                }
+                if let Ok(mut h) = st.home_cache.lock() {
+                    *h = None;
+                }
+                let _ = app2.emit("sync-done", ()); // the library can be browsed from here
+                Ok(())
+            };
+            if let Err(e) = sync::run(&db_path, &cache, opts, &shared, &cancel, &emit, &swap) {
+                // A run that died early (no network, killed feed) must not look like a
+                // success, so the next launch retries after the short backoff.
                 if let Ok(c) = crate::db::open(&db_path) {
                     let _ = crate::db::set_setting(&c, "last_sync_failed", &crate::db::now());
                 }
@@ -752,7 +815,11 @@ fn open_url(url: String) -> Res<()> {
 // Startup
 // ---------------------------------------------------------------------------
 
+/// `CVEDECK_DATA_DIR` moves the library elsewhere (another disk, a USB stick).
 fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("CVEDECK_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
     directories::BaseDirs::new()
         .map(|b| b.data_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
@@ -768,7 +835,7 @@ fn run_sync_cli(full: bool, no_osv: bool) -> i32 {
     }
     let db_path = dir.join("cvedeck.db");
     let mut opts = match db::open(&db_path) {
-        Ok(c) => sync::options_from_settings(&c, full),
+        Ok(c) => sync::Options { headless: true, ..sync::options_from_settings(&c, full) },
         Err(e) => {
             eprintln!("cvedeck: cannot open database: {e}");
             return 1;
@@ -788,7 +855,8 @@ fn run_sync_cli(full: bool, no_osv: bool) -> i32 {
             *l = (line, std::time::Instant::now());
         }
     };
-    if let Err(e) = sync::run(&db_path, &dir.join("cache"), opts, &shared, &cancel, &emit) {
+    let swap = |staged: &std::path::Path| snapshot::install(staged, &db_path);
+    if let Err(e) = sync::run(&db_path, &dir.join("cache"), opts, &shared, &cancel, &emit, &swap) {
         eprintln!("cvedeck: sync failed: {e}");
         return 1;
     }
@@ -817,6 +885,21 @@ pub fn run() {
         let full = args.iter().any(|a| a == "--full");
         let no_osv = args.iter().any(|a| a == "--no-osv");
         std::process::exit(run_sync_cli(full, no_osv));
+    }
+    if let Some(i) = args.iter().position(|a| a == "--snapshot") {
+        // cvedeck --snapshot <dir>: the compressed library and its manifest
+        let Some(out) = args.get(i + 1) else {
+            eprintln!("usage: cvedeck --snapshot <dir>");
+            std::process::exit(1);
+        };
+        match snapshot::publish(&data_dir().join("cvedeck.db"), std::path::Path::new(out)) {
+            Ok(m) => println!("{}", serde_json::to_string_pretty(&m).unwrap_or_default()),
+            Err(e) => {
+                eprintln!("cvedeck: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
     }
     if let Some(i) = args.iter().position(|a| a == "--versions") {
         // cvedeck --versions <vendor> <product> [version]: print the version table
@@ -874,10 +957,11 @@ pub fn run() {
             // into the OS credential store (no-op where none is available).
             secrets::migrate(&conn);
             let hours: i64 = db::get_setting(&conn, "auto_sync_hours").parse().unwrap_or(12);
+            let needs_sync = db::get_setting(&conn, "needs_sync") == "1"; // set by a migration
             // `last_sync` is only written by a fully successful run; a failed,
             // cancelled or interrupted run is retried after a short backoff
             // (see sync::auto_sync_due).
-            let stale = sync::auto_sync_due(&conn, hours, chrono::Utc::now());
+            let stale = sync::auto_sync_due(&conn, hours, chrono::Utc::now()) || needs_sync;
             let last = db::get_setting(&conn, "last_sync");
             let failed = db::get_setting(&conn, "last_sync_failed");
             app.manage(AppState {
@@ -890,7 +974,7 @@ pub fn run() {
             });
             // Background auto-sync: first run, or when the data is stale.
             eprintln!(
-                "cvedeck: auto_sync_hours={hours} last={last:?} failed={failed:?} stale={stale}"
+                "cvedeck: auto_sync_hours={hours} last={last:?} failed={failed:?} needs_sync={needs_sync} stale={stale}"
             );
             if stale {
                 let h = app.handle().clone();
@@ -902,7 +986,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            categories, home, list, category, search, vuln, products, product, product_version, enrich, source_code, save_note,
+            categories, home, list, category, search, vuln, products, product, product_version, enrich, source_code, fix_diff, save_note,
             toggle_saved, library, stats, sync_start, sync_cancel, sync_status, get_settings,
             set_setting, ai_explain, ai_cached, chat_turn, startup_route, desktop_theme, open_url
         ])

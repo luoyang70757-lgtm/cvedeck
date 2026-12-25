@@ -1,0 +1,72 @@
+name: library
+
+# Publishes the prebuilt library that CVEDeck downloads on a first launch.
+# Every day: start from yesterday's copy, read what changed, publish.
+# Every Sunday: rebuild from the original feeds.
+on:
+  schedule:
+    - cron: "17 14 * * *" # after the daily NVD (08:15) and EPSS (13:30) updates
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Rebuild from every feed
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: library
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CVEDECK_DATA_DIR: ${{ github.workspace }}/data
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Sync
+        env:
+          FULL: ${{ inputs.full == true && '--full' || '' }}
+        run: |
+          if [ "$(date -u +%u)" = 7 ]; then FULL=--full; fi
+          # Exit code 2 means a feed failed and its previous data was kept.
+          # The next step refuses to publish when too little data is left.
+          code=0
+          src-tauri/target/release/cvedeck --sync $FULL || code=$?
+          if [ "$code" = 2 ]; then echo "::warning::some feeds failed, see the log"; elif [ "$code" != 0 ]; then exit "$code"; fi
+
+      - name: Snapshot
+        run: src-tauri/target/release/cvedeck --snapshot out
+
+      - name: Publish
+        run: |
+          file=$(jq -r .file out/library.json)
+          notes=$(jq -r '"Prebuilt CVEDeck library, updated every day. CVEDeck downloads it by itself on a first launch.\n\nSynced \(.synced): \(.vulns) vulnerabilities, \(.kev) exploited in the wild, \(.with_exploit) with a public exploit, \(.with_patch) with patch source code.\n"' out/library.json; cat .github/library-notice.md)
+          if ! gh release view library >/dev/null 2>&1; then
+            gh release create library --title "Prebuilt library" --notes "$notes" --prerelease --latest=false --target "$GITHUB_SHA"
+          fi
+          # The data first, then the manifest that points to it.
+          gh release upload library "out/$file" --clobber
+          gh release upload library out/library.json --clobber
+          gh release edit library --notes "$notes"
+          # Keep the previous copy for downloads already running.
+          gh release view library --json assets --jq '.assets[].name | select(endswith(".db.zst"))' | sort -r | tail -n +3 |
+            while read -r old; do gh release delete-asset library "$old" --yes; done

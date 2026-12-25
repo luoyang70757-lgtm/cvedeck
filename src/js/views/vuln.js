@@ -6,6 +6,8 @@ const topPct = (p) => {
   return "top " + (t >= 1 ? t.toFixed(0) : t >= 0.1 ? t.toFixed(1) : t > 0 ? t.toFixed(2) : "0.01") + "%";
 };
 import { practiceBox } from "./learn.js";
+import { guide, wireGuide, loadPatterns, plainWords } from "./guide.js";
+import { fixPanel, wireFixes } from "./fix.js";
 // The vulnerability page: everything known about one CVE / advisory.
 
 import { html, raw, icon, invoke, go, $, $$, esc, fmtNum, fmtDate, ago, pct, host, copy, modal, toast, openUrl, cat, store } from "../core.js";
@@ -112,12 +114,12 @@ export async function viewCode(url, title, original) {
 }
 
 // ---------------------------------------------------------------- page
-export async function vuln({ view, params, isCurrent }) {
+export async function vuln({ view, params, query, isCurrent }) {
   const id = params[0];
   view.className = "view flush";
   view.innerHTML = String(html`<div class="hero"><div class="bg skeleton" style="border-radius:0"></div></div>`);
   let d;
-  try { d = await invoke("vuln", { id }); }
+  try { [d] = await Promise.all([invoke("vuln", { id }), loadPatterns().catch(() => null)]); }
   catch (e) {
     view.innerHTML = String(html`<div class="empty" style="padding-top:120px">${icon("lucide:search-x")}<b>${id} is not in your library yet</b>
       It may be too new for the last sync, or rejected by NVD.<div style="margin-top:16px;display:flex;gap:8px;justify-content:center">
@@ -141,8 +143,9 @@ export async function vuln({ view, params, isCurrent }) {
   const refs = Array.isArray(v.refs) ? v.refs : [];
   const tabs = [
     ["overview", "Overview", "lucide:layout-dashboard"],
+    ["guide", "Guide", "lucide:book-open"],
     ["exploits", "Exploits", "lucide:swords", ex.length],
-    ["patch", "Patch & fix", "lucide:shield-check"],
+    ["patch", "Patch & fix", "deck:patched", d.fixes.length],
     ["tools", "Tools", "lucide:wrench", d.tools.length],
     ["explain", "Explanation", "lucide:graduation-cap", d.attack.length || null],
     ["affected", "Affected", "lucide:package", d.packages.length || null],
@@ -161,7 +164,7 @@ export async function vuln({ view, params, isCurrent }) {
         <div class="title sel">${c.title || c.id}</div>
         <div class="line">
           <b class="mono sel">${c.id}</b>
-          ${c.vendor || c.product ? html`<span class="dotsep"></span><span>${[c.vendor, c.product].filter(Boolean).join(" · ")}</span>` : ""}
+          ${c.vendor || c.product ? html`<span class="dotsep"></span><span>${[...new Set([c.vendor, c.product].filter(Boolean))].join(" · ")}</span>` : ""}
           ${c.published ? html`<span class="dotsep"></span><span>Published ${fmtDate(c.published)}</span>` : ""}
           ${v.aliases.length ? html`<span class="dotsep"></span><span class="mono" style="font-size:12px">${v.aliases.slice(0, 3).join(" · ")}</span>` : ""}
         </div>
@@ -235,7 +238,7 @@ export async function vuln({ view, params, isCurrent }) {
     if (gh) return openUrl(gh.url);
     show("exploits");
   };
-  show("overview");
+  show(tabs.some(([k2]) => k2 === query.get("tab")) ? query.get("tab") : "overview");
 
   // live enrichment
   invoke("enrich", { id: c.id, force: false }).then((en) => {
@@ -243,7 +246,7 @@ export async function vuln({ view, params, isCurrent }) {
     state.enrich = en;
     const st = $("#v-enrich-state", view);
     if (st) st.innerHTML = en.errors?.length ? String(html`<span title="${en.errors.join("\n")}">${icon("lucide:cloud-off", "s")} partial live data</span>`) : String(html`${icon("lucide:cloud-check", "s")} live sources`);
-    if (["overview", "exploits", "patch", "affected", "timeline", "refs"].includes(state.tab)) {
+    if (["overview", "guide", "exploits", "patch", "affected", "timeline", "refs"].includes(state.tab)) {
       const y = $("#scroller").scrollTop; show(state.tab); $("#scroller").scrollTop = y;
     }
   }).catch(() => {});
@@ -258,6 +261,7 @@ function avail(label, ic, n, jump) {
 }
 
 const TABS = {
+  guide,
   overview(s) {
     const { d, enrich: en } = s;
     const v = d.vuln, c = v.card;
@@ -269,6 +273,10 @@ const TABS = {
     const cnaTitle = en?.cve?.title;
     return html`<div class="cols">
       <div>
+        <div class="box plain">
+          <h3>${icon("lucide:book-open")}In plain words<a class="right" href="javascript:void 0" data-goto="guide">read the full guide →</a></h3>
+          ${plainWords(d).map((t) => html`<p class="desc">${t}</p>`)}
+        </div>
         <div class="box">
           <h3>${icon("lucide:file-text")}Description<span class="right">${v.source === "osv" ? "GitHub / OSV advisory" : "NVD"}</span></h3>
           ${cnaTitle && cnaTitle !== c.title ? html`<div class="h-s sel" style="margin-bottom:8px">${cnaTitle}</div>` : ""}
@@ -285,6 +293,7 @@ const TABS = {
             ${avail("GitHub repos (live search)", "lucide:search-code", gh, { tab: "exploits", anchor: "g-github" })}
             ${avail("Practice lab (Vulhub)", "lucide:container", n("vulhub"), { tab: "exploits", anchor: "g-vulhub" })}
             ${avail("ATT&CK techniques", "lucide:target", d.attack.length, { tab: "explain", anchor: "g-attack" })}
+            ${avail("Patch source code", "deck:patched", d.fixes.length, { tab: "patch", anchor: "" })}
           </div>
           ${ssvc ? html`<div class="vector" style="margin-top:12px">
             ${Object.entries(ssvc).filter(([k2]) => k2 !== "timestamp").map(([k2, val]) => html`<div class="${/active|yes|total/i.test(val) ? "bad" : /poc|partial/i.test(val) ? "mid" : "ok"}"><span>CISA SSVC · ${k2}</span><b>${String(val)}</b></div>`)}
@@ -451,6 +460,7 @@ const TABS = {
     const pk = dedupePkgs(d.packages);
     const mitig = d.cwes.flatMap((w) => (w.mitigations || []).filter((m) => typeof m === "object").slice(0, 4).map((m) => ({ ...m, cwe: w.id })));
     return html`<div class="cols"><div>
+      ${fixPanel(d.fixes)}
       ${c.kev ? html`<div class="box kev-box"><h3>${icon("lucide:siren")}CISA required action</h3><p class="desc">${v.kev_action}</p>
         <div class="muted" style="font-size:12.5px">US federal agencies must remediate by ${fmtDate(v.kev_due)}.</div></div>` : ""}
       ${en?.cve?.solutions?.length ? html`<div class="box"><h3>${icon("lucide:badge-check")}Vendor solution<span class="right">from the CNA record</span></h3>${en.cve.solutions.map((t) => html`<p class="desc s" style="white-space:pre-line">${t}</p>`)}</div>` : ""}
@@ -460,7 +470,7 @@ const TABS = {
         ${pk.map((p) => html`<tr><td>${p.ecosystem}</td><td class="mono">${p.name}</td><td class="bad-v">${p.introduced || "—"}</td><td>${p.fixed ? html`<span class="fixed-v">${p.fixed}</span>` : html`<span class="faint">no fix yet</span>`}</td></tr>`)}
         </tbody></table></div>` : ""}
       ${d.fix.length ? html`<div class="box"><h3>${icon("lucide:list-checks")}Remediation plan</h3><div class="steps">${d.fix.map((f) => html`<div class="step"><div><b>${f.title}</b><p>${f.detail}</p>${f.command ? cmd(f.command) : ""}</div></div>`)}</div></div>` : ""}
-      ${!pk.length && !d.fix.length && !patchy.length && !c.kev ? html`<div class="empty">${icon("lucide:shield-question")}<b>No patch information published</b>Check the references and the vendor's site.</div>` : ""}
+      ${!pk.length && !d.fix.length && !patchy.length && !c.kev && !d.fixes.length ? html`<div class="empty">${icon("lucide:shield-question")}<b>No patch information published</b>Check the references and the vendor's site.</div>` : ""}
     </div><div>
       ${patchy.length ? html`<div class="box"><h3>${icon("lucide:link")}Patches & advisories<span class="right">${patchy.length}</span></h3>
         <div class="ref-list">${patchy.map((r) => html`<a href="#" data-u="${r.url}">${icon("lucide:external-link", "s")}<span class="u">${host(r.url)}<span class="faint"> ${r.url.replace(/^https?:\/\/[^/]+/, "").slice(0, 60)}</span></span><span class="tg">${(r.tags || []).slice(0, 2).map((t) => html`<span>${t}</span>`)}</span></a>`)}</div></div>` : ""}
@@ -649,6 +659,8 @@ function dedupePkgs(pk) {
 }
 
 function after(pane, s) {
+  if (s.tab === "guide") wireGuide(pane, s);
+  if (s.tab === "patch") wireFixes(pane, s.d.vuln.card.id, s.d.fixes);
   for (const pre of $$("pre.code code", pane)) window.hljs?.highlightElement(pre);
   wireRows(pane);
   if (s.tab === "notes") {

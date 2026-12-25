@@ -15,40 +15,35 @@ export function primaryCat(c) {
 }
 export const hueOf = (c) => primaryCat(c)?.hue ?? (hash(c.id || "") % 360);
 
+/** One quiet hue per category. `a` and `b` set the lightness of the two ends. */
 export function gradient(hue, a = 52, b = 18) {
-  return `linear-gradient(135deg, hsl(${hue} 58% ${a}%) 0%, hsl(${(hue + 32) % 360} 62% ${b + 12}%) 55%, hsl(${(hue + 55) % 360} 70% ${b}%) 100%)`;
+  return `linear-gradient(160deg, hsl(${hue} 38% ${Math.round(a * 0.72)}%), hsl(${hue} 42% ${Math.round(b * 0.95)}%))`;
 }
 
-/** Deterministic album-style cover for a vulnerability, as inline SVG. */
+/**
+ * Cover of a vulnerability: the brand's card, seen from its open side. The slot
+ * is the flaw. It is empty while no patch code is known, and holds the mint
+ * piece once it is, so a shelf shows at a glance what can be studied and fixed.
+ */
 export function cover(c, { big = false } = {}) {
-  const h = hash(c.id || "x");
   const k = primaryCat(c);
-  const hue = k?.hue ?? h % 360;
-  const hue2 = (hue + 28 + (h % 40)) % 360;
-  const gid = "g" + (h % 1e9).toString(36) + (big ? "b" : "");
-  const pat = h % 4;
+  const hue = hueOf(c);
+  const gid = "c" + hash((c.id || "x") + (big ? "b" : "")).toString(36);
   const sev = c.severity || "";
   const score = c.cvss != null ? Number(c.cvss).toFixed(1) : "—";
-  const ico = iconId(k?.icon || "lucide:shield-alert");
-  const vendor = (c.vendor || c.product || "").slice(0, 26);
-  let deco = "";
-  const W = "rgba(255,255,255,";
-  if (pat === 0) for (let i = 0; i < 7; i++) deco += `<circle cx="168" cy="40" r="${18 + i * 22}" fill="none" stroke="${W}${0.10 - i * 0.012})" stroke-width="1.5"/>`;
-  else if (pat === 1) for (let i = -4; i < 12; i++) deco += `<line x1="${i * 26}" y1="0" x2="${i * 26 + 200}" y2="200" stroke="${W}0.06)" stroke-width="9"/>`;
-  else if (pat === 2) for (let y = 14; y < 200; y += 18) for (let x = 14; x < 200; x += 18) deco += `<circle cx="${x}" cy="${y}" r="1.3" fill="${W}0.13)"/>`;
-  else for (let i = 0; i < 6; i++) deco += `<path d="M0 ${60 + i * 26} Q 50 ${40 + i * 26} 100 ${60 + i * 26} T 200 ${60 + i * 26}" fill="none" stroke="${W}0.08)" stroke-width="2"/>`;
-  const sevBar = SEV_HEX[sev] || "#8a8a90";
-  return raw(`<svg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(c.id)}">
-    <defs><linearGradient id="${gid}" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="hsl(${hue} 62% 50%)"/><stop offset=".6" stop-color="hsl(${hue2} 58% 27%)"/><stop offset="1" stop-color="hsl(${(hue2 + 20) % 360} 64% 12%)"/></linearGradient>
-      <radialGradient id="${gid}r" cx=".85" cy=".1" r=".9"><stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient></defs>
-    <rect width="200" height="200" fill="url(#${gid})"/><rect width="200" height="200" fill="url(#${gid}r)"/>${deco}
-    <g transform="translate(150 150) rotate(-14)" opacity=".2" color="#fff"><svg x="-62" y="-62" width="124" height="124" viewBox="0 0 24 24"><use href="#${ico}"/></svg></g>
-    <text x="14" y="26" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700" fill="#fff" fill-opacity=".92">${esc(c.id)}</text>
-    ${c.kev ? `<rect x="156" y="12" width="32" height="17" rx="4" fill="#e5484d"/><text x="172" y="24.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="9.5" font-weight="800" fill="#fff">KEV</text>` : ""}
-    <text x="14" y="${vendor ? 163 : 178}" font-family="Inter, sans-serif" font-size="40" font-weight="850" letter-spacing="-2" fill="#fff">${score}</text>
-    <rect x="14" y="${vendor ? 169 : 184}" width="${sev ? 34 : 0}" height="3.5" rx="2" fill="${sevBar}"/>
-    ${vendor ? `<text x="14" y="188" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#fff" fill-opacity=".8">${esc(vendor)}</text>` : ""}
+  const who = c.vendor || c.product || "";
+  const name = who.length > 22 ? who.slice(0, 21) + "…" : who;
+  return raw(`<svg viewBox="0 0 200 200" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="${esc(`${c.id}, score ${score}${c.kev ? ", exploited in the wild" : ""}${c.n_fix ? ", patch code available" : ""}`)}">
+    <defs><linearGradient id="${gid}" x1="0" y1="0" x2=".35" y2="1"><stop offset="0" stop-color="hsl(${hue} 36% 34%)"/><stop offset="1" stop-color="hsl(${hue} 42% 17%)"/></linearGradient></defs>
+    <rect width="200" height="200" fill="url(#${gid})"/>
+    <path d="M200 62h-58a26 26 0 0 0-26 26v14a26 26 0 0 0 26 26h58z" fill="hsl(${hue} 45% 8%)"/>
+    ${c.n_fix ? `<rect x="134" y="79" width="66" height="32" rx="11" fill="#3DDC97"/><rect x="180" y="79" width="20" height="32" fill="#3DDC97"/>` : ""}
+    <svg x="14" y="52" width="66" height="66" viewBox="0 0 24 24" color="hsl(${hue} 55% 86%)"><use href="#${iconId(k?.icon || "lucide:shield-alert")}"/></svg>
+    <text x="14" y="27" font-family="JetBrains Mono, monospace" font-size="12" font-weight="600" fill="#fff">${esc(c.id)}</text>
+    ${c.kev ? `<rect x="155" y="13" width="33" height="19" rx="5" fill="#e5484d"/><text x="171.5" y="26.5" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="700" fill="#fff">KEV</text>` : ""}
+    <text x="13" y="${name ? 168 : 184}" font-family="Inter, sans-serif" font-size="34" font-weight="700" letter-spacing="-1.4" fill="#fff">${score}</text>
+    ${sev ? `<rect x="${score.length > 3 ? 84 : 68}" y="${name ? 157 : 173}" width="11" height="11" rx="3" fill="${SEV_HEX[sev] || "#8a8a90"}"/>` : ""}
+    ${name ? `<text x="14" y="187" font-family="Inter, sans-serif" font-size="11.5" font-weight="500" fill="#fff" fill-opacity=".82">${esc(name)}</text>` : ""}
   </svg>`);
 }
 
@@ -135,19 +130,20 @@ export function exIcons(c) {
     <span class="${c.n_msf ? "on" : ""}" title="${c.n_msf ? c.n_msf + " Metasploit module(s)" : "No Metasploit module"}">${icon("lucide:crosshair")}</span>
     <span class="${c.n_edb ? "on" : ""}" title="${c.n_edb ? c.n_edb + " Exploit-DB exploit(s)" : "No Exploit-DB entry"}">${icon("lucide:bug")}</span>
     <span class="${c.n_nuclei ? "on" : ""}" title="${c.n_nuclei ? "nuclei template" : "No nuclei template"}">${icon("lucide:radar")}</span>
+    <span class="${c.n_fix ? "on" : ""}" title="${c.n_fix ? "Patch code available" : "No patch code linked"}">${icon(c.n_fix ? "deck:patched" : "deck:flaw")}</span>
     <span class="${c.n_poc ? "on" : ""}" title="${c.n_poc ? c.n_poc + " GitHub PoC(s)" : "No GitHub PoC"}">${icon("si:github")}</span>
   </span>`;
 }
 
 export function trackRows(rows, start = 0) {
-  return rows.map((c, i) => html`<tr data-id="${c.id}">
+  return html`${rows.map((c, i) => html`<tr data-id="${c.id}">
     <td class="num">${start + i + 1}</td>
     <td><div class="ttl"><div class="th">${cover(c)}</div><div class="tx"><b title="${c.title}">${c.title || c.id}</b><span><span class="mono">${c.id}</span>${c.vendor || c.product ? raw(`<span class="dotsep"></span>${esc([c.vendor, c.product].filter(Boolean).join(" · "))}`) : ""}</span></div></div></td>
     <td>${sevBadge(c.severity, c.cvss)}</td>
     <td class="epss" title="EPSS percentile ${pct(c.epss_pct)}">${c.epss != null ? html`${pct(c.epss, c.epss < 0.1 ? 2 : 1)}<span class="bar-mini"><i style="width:${Math.round((c.epss_pct || 0) * 100)}%"></i></span>` : raw('<span class="faint">—</span>')}</td>
     <td>${exIcons(c)}</td>
     <td class="date" title="${c.published}">${fmtDate(c.published)}</td>
-  </tr>`);
+  </tr>`)}`;
 }
 
 export function trackTable(rows, start = 0) {
@@ -205,6 +201,7 @@ export function filterBar(f) {
     <button class="chipf ${f.msf ? "on" : ""}" data-f="msf">${icon("lucide:crosshair")}Metasploit</button>
     <button class="chipf ${f.nuclei ? "on" : ""}" data-f="nuclei">${icon("lucide:radar")}Nuclei</button>
     <button class="chipf ${f.poc ? "on" : ""}" data-f="poc">${icon("si:github")}GitHub PoC</button>
+    <button class="chipf ${f.fix ? "on" : ""}" data-f="fix">${icon("deck:patched")}Patch code</button>
     <button class="chipf ${f.rce ? "on" : ""}" data-f="rce">${icon("lucide:terminal")}RCE</button>
     <select class="chipf" data-f="year"><option value="">Any year</option>${years.map((y) => html`<option value="${y}" ${f.year == y ? "selected" : ""}>${y}</option>`)}</select>
     <select class="chipf" data-f="since_days"><option value="">Any time</option>${TIME_WINDOWS.map(([v, l]) => html`<option value="${v}" ${String(f.since_days ?? "") === v ? "selected" : ""}>${l}</option>`)}</select>

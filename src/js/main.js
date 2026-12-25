@@ -48,7 +48,7 @@ function shell() {
   <div class="app">
     <aside class="side">
       <div class="panel">
-        <div class="brand"><div class="logo">${icon("lucide:shield-half", "l")}</div><div><b>CVEDeck</b><small>vulnerability library</small></div></div>
+        <div class="brand"><div class="logo">${icon("deck:mark")}</div><div><b>CVEDeck</b><small>The flaw and its fix</small></div></div>
         <nav class="nav" id="nav">
           <a href="#/home" data-r="/home">${icon("lucide:house")}<span>Home</span></a>
           <a href="#/latest" data-r="/latest">${icon("lucide:newspaper")}<span>Latest</span></a>

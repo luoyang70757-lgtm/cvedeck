@@ -14,7 +14,7 @@ export async function settings({ view }) {
         <div class="box"><h3>${icon("lucide:refresh-cw")}Sync</h3>
           <dl class="kv"><dt>Last sync</dt><dd>${st.last_sync ? `${fmtDate(st.last_sync)} · ${ago(st.last_sync)}` : "never"}</dd>
             <dt>Newest entry</dt><dd>${fmtDate(st.newest)}</dd>
-            <dt>Database</dt><dd>${(st.db_bytes / 1048576).toFixed(0)} MB · <span class="mono" style="font-size:12px">${s.data_dir}</span></dd></dl>
+            <dt>Database</dt><dd>${(st.db_bytes / 1048576).toFixed(0)} MB · <span class="mono" style="font-size:12px">${s.data_dir}</span><br><span class="faint">To keep it on another disk, start CVEDeck with CVEDECK_DATA_DIR set to a folder there.</span></dd></dl>
           <div class="field" style="margin-top:14px"><label>Language / 语言</label>
             <select class="input" id="s-lang"><option value="en" ${s.ui_lang !== "zh" ? "selected" : ""}>English</option><option value="zh" ${s.ui_lang === "zh" ? "selected" : ""}>简体中文</option></select></div>
           <div class="field" style="margin-top:14px"><label>Automatic sync when the data is older than</label>
@@ -61,8 +61,9 @@ export async function settings({ view }) {
           <div style="display:flex;gap:8px"><input class="input" id="s-cd" type="password" style="flex:1" placeholder="${s.cvedetails_key_set ? "a token is saved" : "CVE Details API token"}"><button class="btn" data-key="cvedetails_key" data-in="s-cd">Save</button></div>
         </div>
         <div class="box"><h3>${icon("lucide:info")}About</h3>
-          <dl class="kv"><dt>Version</dt><dd>CVEDeck 0.2</dd><dt>Library</dt><dd>${fmtNum(st.total)} vulnerabilities · ${fmtNum(st.cwe)} CWE · ${fmtNum(st.capec)} CAPEC</dd>
+          <dl class="kv"><dt>Version</dt><dd>CVEDeck 0.3</dd><dt>Library</dt><dd>${fmtNum(st.total)} vulnerabilities · ${fmtNum(st.cwe)} CWE · ${fmtNum(st.capec)} CAPEC</dd>
           <dt>Exploits</dt><dd>${fmtNum(st.edb)} with Exploit-DB · ${fmtNum(st.msf)} Metasploit · ${fmtNum(st.nuclei)} nuclei · ${fmtNum(st.poc)} GitHub PoC</dd>
+          <dt>Patches</dt><dd>${fmtNum(st.fix)} vulnerabilities with the source code of their patch</dd>
           <dt>Packages</dt><dd>${fmtNum(st.packages)} affected-package records</dd>
           <dt>Theme</dt><dd>Follows your desktop theme (~/.config/themes/current.json) live.</dd></dl>
           <p class="faint" style="font-size:12px;margin-top:10px">Data: NIST NVD, CISA KEV, FIRST EPSS, Exploit-DB (OffSec), Rapid7 Metasploit, ProjectDiscovery nuclei-templates, nomi-sec PoC-in-GitHub, OSV.dev / GitHub Advisory Database, MITRE CWE, CAPEC & ATT&CK, CTID mappings, Vulhub, cve.org.</p>

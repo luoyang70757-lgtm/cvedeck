@@ -144,8 +144,6 @@ struct CpeMatch {
 struct Reference {
     url: String,
     #[serde(default)]
-    source: String,
-    #[serde(default)]
     tags: Vec<String>,
 }
 
@@ -243,7 +241,7 @@ fn convert(c: Cve) -> Option<VulnIn> {
         .references
         .iter()
         .take(120)
-        .map(|r| json!({ "url": r.url, "tags": r.tags, "source": r.source }))
+        .map(|r| json!({ "url": r.url, "tags": r.tags }))
         .collect();
 
     // Vendor / product: the CNA's own naming is the nicest; fall back to CPE.

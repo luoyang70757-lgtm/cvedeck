@@ -31,6 +31,7 @@ export async function home({ view, isCurrent }) {
     ["lucide:flame", "Exploited in the wild", { kev: true, sort: "kev" }, st.kev, 2],
     ["lucide:crosshair", "Metasploit-ready", { msf: true, sort: "new" }, st.msf, 210],
     ["si:github", "GitHub proof-of-concepts", { poc: true, sort: "new" }, st.poc, 260],
+    ["deck:patched", "Patch source code", { fix: true, sort: "heat" }, st.fix, 155],
     ["lucide:terminal", "Remote code execution", { rce: true, sort: "heat" }, null, 0],
     ["lucide:bug", "Exploit-DB exploits", { exploit: true, sort: "new" }, st.with_exploit, 30],
     ["lucide:radar", "Nuclei-detectable", { nuclei: true, sort: "new" }, st.nuclei, 170],

@@ -1,7 +1,7 @@
 [package]
 name = "cvedeck"
-version = "0.2.0"
-description = "A Spotify-style, AI-boosted, offline-first library of real security vulnerabilities for CTF players and junior pentesters."
+version = "0.3.0"
+description = "The flaw and its fix: an offline library of real security vulnerabilities for CTF players and pentesters."
 authors = ["HACKER2025998"]
 edition = "2021"
 rust-version = "1.77"
@@ -26,6 +26,8 @@ chrono = { version = "0.4", features = ["clock"] }
 flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 csv = "1"
+sha2 = "0.10"
+zstd = { version = "0.13", features = ["zstdmt"] }
 
 # OS credential store for API keys (see src/secrets.rs). Linux/BSD use the
 # `secret-tool` CLI at runtime so no D-Bus/libdbus build dependency is needed.

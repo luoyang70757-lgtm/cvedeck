@@ -1,0 +1,274 @@
+{
+ "sqli": {
+  "plain": "The application builds a database query by gluing user input into the SQL text. Input that contains SQL is then executed as part of the query.",
+  "lang": "python",
+  "bad": "user = request.args[\"user\"]\ncur.execute(\"SELECT * FROM users WHERE name = '\" + user + \"'\")",
+  "good": "user = request.args[\"user\"]\ncur.execute(\"SELECT * FROM users WHERE name = %s\", (user,))",
+  "why": "The query and the value travel separately. The database parses the SQL before it sees the value, so a quote in the input is only a character.",
+  "verify": "Send a single quote, then a pair such as 1=1 and 1=2. A fixed page answers all of them the same way."
+ },
+ "xss": {
+  "plain": "Text supplied by one user is written into a page without being encoded, so the browser of the next visitor runs it as code.",
+  "lang": "javascript",
+  "bad": "const name = new URLSearchParams(location.search).get(\"name\");\ngreeting.innerHTML = \"Hello \" + name;",
+  "good": "const name = new URLSearchParams(location.search).get(\"name\");\ngreeting.textContent = \"Hello \" + name;",
+  "why": "textContent never creates elements. On the server, the equivalent is the template engine's automatic escaping for the exact place the value lands in.",
+  "verify": "Submit a harmless marker such as <b>x7</b>. It must come back as visible text, not as bold."
+ },
+ "csrf": {
+  "plain": "The server accepts a state-changing request because the session cookie is valid, without checking that the user meant to send it.",
+  "lang": "python",
+  "bad": "@app.post(\"/email\")\ndef change_email():\n    current_user.email = request.form[\"email\"]\n    db.session.commit()",
+  "good": "from flask_wtf.csrf import CSRFProtect\nCSRFProtect(app)                      # rejects POSTs without a valid token\napp.config[\"SESSION_COOKIE_SAMESITE\"] = \"Lax\"\n\n@app.post(\"/email\")\ndef change_email():\n    current_user.email = request.form[\"email\"]\n    db.session.commit()",
+  "why": "Another site can make the browser send the cookie, but it cannot read the per-session token that the form must contain.",
+  "verify": "Replay the request without its token. It must be rejected."
+ },
+ "ssrf": {
+  "plain": "The server fetches an address chosen by the user, so an attacker can make it contact internal services that are not reachable from outside.",
+  "lang": "python",
+  "bad": "url = request.args[\"url\"]\nreturn requests.get(url).content",
+  "good": "ALLOWED = {\"images.example.com\"}\nu = urlparse(request.args[\"url\"])\nif u.scheme != \"https\" or u.hostname not in ALLOWED:\n    abort(400)\nreturn requests.get(u.geturl(), allow_redirects=False, timeout=5).content",
+  "why": "Only known hosts can be reached, and redirects are not followed, so an allowed host cannot bounce the request inward.",
+  "verify": "Point the parameter at a listener you control, then at 127.0.0.1. Neither request should leave the server."
+ },
+ "xxe": {
+  "plain": "The XML parser follows references to external files or addresses that the sender of the document declared.",
+  "lang": "java",
+  "bad": "DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();\nDocument d = f.newDocumentBuilder().parse(input);",
+  "good": "DocumentBuilderFactory f = DocumentBuilderFactory.newInstance();\nf.setFeature(\"http://apache.org/xml/features/disallow-doctype-decl\", true);\nDocument d = f.newDocumentBuilder().parse(input);",
+  "why": "External entities can only be declared in a DOCTYPE. Refusing the DOCTYPE removes the whole feature.",
+  "verify": "Send a document with a DOCTYPE that declares an internal entity. The parser must raise an error."
+ },
+ "ssti": {
+  "plain": "User input becomes part of the template itself instead of a value given to the template, so the template engine evaluates it.",
+  "lang": "python",
+  "bad": "return render_template_string(\"Hello \" + request.args[\"name\"])",
+  "good": "return render_template_string(\"Hello {{ name }}\", name=request.args[\"name\"])",
+  "why": "The template is constant. The input is data that gets printed, never an expression that gets evaluated.",
+  "verify": "Submit {{7*7}}. The page must show the braces, not 49."
+ },
+ "deserialization": {
+  "plain": "The application rebuilds objects from bytes the user controls. Some formats let those bytes choose which code runs during the rebuild.",
+  "lang": "python",
+  "bad": "import pickle\nsession = pickle.loads(base64.b64decode(cookie))",
+  "good": "import json\nsession = json.loads(base64.b64decode(cookie))\nvalidate(session, SESSION_SCHEMA)",
+  "why": "JSON can only describe plain values. It cannot name a class or a function to call.",
+  "verify": "Look for serialized blobs in cookies and parameters (rO0AB for Java, gASV for recent Python pickles). They should be gone, or signed and checked before decoding."
+ },
+ "command-injection": {
+  "plain": "User input is placed in a shell command line. Characters such as ; | $( ) then start extra commands.",
+  "lang": "python",
+  "bad": "host = request.args[\"host\"]\nos.system(\"ping -c 1 \" + host)",
+  "good": "host = str(ipaddress.ip_address(request.args[\"host\"]))\nsubprocess.run([\"ping\", \"-c\", \"1\", host], check=False, timeout=5)",
+  "why": "No shell is started, so there is nothing to interpret the special characters. The input is also parsed as an address first, which blocks values that look like options.",
+  "verify": "Send a value that adds a delay, for example a sleep after a semicolon. The response time must not change."
+ },
+ "code-injection": {
+  "plain": "Input reaches a function that evaluates text as source code.",
+  "lang": "php",
+  "bad": "$op = $_GET[\"op\"];\neval(\"\\$result = $a $op $b;\");",
+  "good": "$ops = [\"add\" => fn($a, $b) => $a + $b, \"sub\" => fn($a, $b) => $a - $b];\n$op = $_GET[\"op\"] ?? \"\";\nif (!isset($ops[$op])) { http_response_code(400); exit; }\n$result = $ops[$op]($a, $b);",
+  "why": "The user chooses from a fixed list of operations. No text supplied from outside is ever compiled.",
+  "verify": "Search the code for eval, exec, Function and similar calls, and follow where each argument comes from."
+ },
+ "path-traversal": {
+  "plain": "A file name supplied by the user can contain ../ and walk out of the folder it was meant to stay in.",
+  "lang": "python",
+  "bad": "name = request.args[\"file\"]\nreturn open(\"/srv/files/\" + name).read()",
+  "good": "base = Path(\"/srv/files\").resolve()\ntarget = (base / request.args[\"file\"]).resolve()\nif not target.is_relative_to(base):\n    abort(404)\nreturn target.read_text()",
+  "why": "The path is resolved first, with every ../ and symbolic link applied, and only then compared with the allowed folder.",
+  "verify": "Request ../ sequences, plain and URL-encoded (%2e%2e%2f). Each must return the same 'not found' answer."
+ },
+ "file-upload": {
+  "plain": "The server stores an uploaded file where it can be executed, trusting the name or type announced by the sender.",
+  "lang": "php",
+  "bad": "move_uploaded_file($_FILES[\"f\"][\"tmp_name\"], \"uploads/\" . $_FILES[\"f\"][\"name\"]);",
+  "good": "$types = [\"image/png\" => \"png\", \"image/jpeg\" => \"jpg\"];\n$mime = (new finfo(FILEINFO_MIME_TYPE))->file($_FILES[\"f\"][\"tmp_name\"]);\nif (!isset($types[$mime])) { http_response_code(415); exit; }\n$name = bin2hex(random_bytes(16)) . \".\" . $types[$mime];\nmove_uploaded_file($_FILES[\"f\"][\"tmp_name\"], \"/srv/uploads/\" . $name);  // outside the web root",
+  "why": "The server picks the name and the extension, and the folder is not served by the interpreter, so the file cannot run.",
+  "verify": "Upload a harmless script file. It must be refused, or come back as a download and never be executed."
+ },
+ "auth-bypass": {
+  "plain": "A protected action can be reached without proving who you are, often through a route or a header that skips the check.",
+  "lang": "javascript",
+  "bad": "app.use(\"/admin\", requireLogin);\napp.post(\"/api/admin/reset\", resetHandler);   // never covered by the check",
+  "good": "app.use(requireLogin);                        // everything is protected...\napp.get(\"/login\", allowAnonymous, loginPage);  // ...except what is listed\napp.post(\"/api/admin/reset\", requireRole(\"admin\"), resetHandler);",
+  "why": "Access is refused by default. A forgotten route fails closed instead of open. (allowAnonymous stands for your framework's exception mechanism.)",
+  "verify": "Call each sensitive address with no session at all. Every one must answer 401 or 403."
+ },
+ "idor": {
+  "plain": "The server checks that you are logged in, but not that the record you ask for belongs to you.",
+  "lang": "python",
+  "bad": "@login_required\ndef invoice(id):\n    return Invoice.query.get_or_404(id)",
+  "good": "@login_required\ndef invoice(id):\n    return Invoice.query.filter_by(id=id, owner_id=current_user.id).first_or_404()",
+  "why": "Ownership is part of the query, so someone else's record does not exist from this user's point of view.",
+  "verify": "With two test accounts, request a record of A while logged in as B. The answer must be 403 or 404."
+ },
+ "open-redirect": {
+  "plain": "The site sends visitors to an address taken from the link, which lends its good name to a phishing page.",
+  "lang": "python",
+  "bad": "return redirect(request.args[\"next\"])",
+  "good": "n = request.args.get(\"next\", \"/\")\nu = urlparse(n)\nif u.scheme or u.netloc or not n.startswith(\"/\") or n.startswith(\"//\") or \"\\\\\" in n:\n    n = \"/\"\nreturn redirect(n)",
+  "why": "Only paths on the same site are accepted. Forms that browsers treat as another host, such as //evil.example, are refused.",
+  "verify": "Try https://example.org, //example.org and /\\example.org. All must stay on the site."
+ },
+ "prototype-pollution": {
+  "plain": "A recursive merge copies a key named __proto__, which changes the default properties of every object in the program.",
+  "lang": "javascript",
+  "bad": "function merge(dst, src) {\n  for (const k in src) {\n    if (typeof src[k] === \"object\") merge(dst[k] ??= {}, src[k]);\n    else dst[k] = src[k];\n  }\n}",
+  "good": "const BLOCKED = new Set([\"__proto__\", \"constructor\", \"prototype\"]);\nfunction merge(dst, src) {\n  for (const k of Object.keys(src)) {\n    if (BLOCKED.has(k)) continue;\n    if (src[k] && typeof src[k] === \"object\") {\n      if (!Object.hasOwn(dst, k)) dst[k] = {};\n      merge(dst[k], src[k]);\n    } else dst[k] = src[k];\n  }\n}",
+  "why": "The three keys that lead to the shared prototype are skipped, and only the object's own properties are followed.",
+  "verify": "Merge JSON.parse('{\"__proto__\":{\"x7\":1}}') into an object. Afterwards ({}).x7 must be undefined."
+ },
+ "buffer-overflow": {
+  "plain": "The program copies more bytes than the destination can hold, and the excess overwrites neighbouring memory.",
+  "lang": "c",
+  "bad": "void greet(const char *name) {\n    char buf[32];\n    strcpy(buf, name);\n    puts(buf);\n}",
+  "good": "void greet(const char *name) {\n    char buf[32];\n    int n = snprintf(buf, sizeof buf, \"%s\", name);\n    if (n < 0 || (size_t)n >= sizeof buf) return;   /* too long: refuse */\n    puts(buf);\n}",
+  "why": "The copy knows the size of the destination and cannot pass it. The over-long case is handled explicitly.",
+  "verify": "Build with -fsanitize=address and send an over-long input. The sanitizer must stay silent."
+ },
+ "out-of-bounds": {
+  "plain": "A position or length taken from the input is used without checking that it stays inside the array.",
+  "lang": "c",
+  "bad": "int get(const struct table *t, int i) {\n    return t->items[i];\n}",
+  "good": "int get(const struct table *t, size_t i, int *out) {\n    if (i >= t->count) return -1;\n    *out = t->items[i];\n    return 0;\n}",
+  "why": "The index is unsigned, so it cannot be negative, and it is compared with the real number of elements before use.",
+  "verify": "Fuzz the parser with AddressSanitizer enabled, using the sample that used to crash."
+ },
+ "use-after-free": {
+  "plain": "The program keeps using a block of memory after giving it back. Someone else's data may be there by then.",
+  "lang": "c",
+  "bad": "free(conn->buf);\nif (conn->flags & RETRY)\n    send_all(conn->fd, conn->buf, conn->len);",
+  "good": "if (conn->flags & RETRY)\n    send_all(conn->fd, conn->buf, conn->len);\nfree(conn->buf);\nconn->buf = NULL;\nconn->len = 0;",
+  "why": "The memory is released after its last use, and the pointer is cleared so a later mistake crashes cleanly instead of reading someone else's data.",
+  "verify": "Run the triggering sequence under AddressSanitizer (or KASAN for a kernel). No heap-use-after-free may be reported."
+ },
+ "double-free": {
+  "plain": "The same memory block is released twice, which corrupts the allocator's own records.",
+  "lang": "c",
+  "bad": "if (parse(msg) < 0)\n    free(msg->data);\n...\nfree(msg->data);",
+  "good": "if (parse(msg) < 0)\n    goto out;\n...\nout:\n    free(msg->data);\n    msg->data = NULL;",
+  "why": "There is a single exit that releases the block, and free(NULL) does nothing if it is reached again.",
+  "verify": "Run the error path under AddressSanitizer. It reports 'attempting double-free' on the old version."
+ },
+ "integer-overflow": {
+  "plain": "A size calculation exceeds what the integer type can hold and wraps to a small number, so too little memory is reserved.",
+  "lang": "c",
+  "bad": "uint32_t size = count * sizeof(struct item);   /* can wrap */\nstruct item *v = malloc(size);",
+  "good": "size_t size;\nif (__builtin_mul_overflow(count, sizeof(struct item), &size))\n    return -EOVERFLOW;\nstruct item *v = malloc(size);",
+  "why": "The multiplication reports when the result does not fit, so a huge count is refused instead of becoming a tiny allocation.",
+  "verify": "Build with -fsanitize=undefined,address and test with the largest accepted count."
+ },
+ "format-string": {
+  "plain": "User text is used as the format of a printf call, so sequences such as %x or %n read and write memory.",
+  "lang": "c",
+  "bad": "syslog(LOG_INFO, message);",
+  "good": "syslog(LOG_INFO, \"%s\", message);",
+  "why": "The format is a constant. The user's text is only an argument.",
+  "verify": "Send %p.%p.%p. It must be logged literally. Compile with -Wformat-security to find the others."
+ },
+ "type-confusion": {
+  "plain": "The program treats an object as if it were of another type, so its fields are read at the wrong places.",
+  "lang": "cpp",
+  "bad": "auto* s = static_cast<StringObj*>(value);\nreturn s->length;",
+  "good": "auto* s = dynamic_cast<StringObj*>(value);\nif (!s) throw TypeError(\"string expected\");\nreturn s->length;",
+  "why": "The real type is checked at run time before the object is used as that type.",
+  "verify": "Build with -fsanitize=vptr or Clang CFI and run the sample that used to crash."
+ },
+ "null-deref": {
+  "plain": "The program follows a pointer that can be empty, usually after an error nobody checked, and crashes.",
+  "lang": "c",
+  "bad": "struct user *u = find_user(id);\nprintf(\"%s\\n\", u->name);",
+  "good": "struct user *u = find_user(id);\nif (!u)\n    return -ENOENT;\nprintf(\"%s\\n\", u->name);",
+  "why": "The 'not found' case is handled before the pointer is used.",
+  "verify": "Trigger the failing lookup. The program must return an error and keep running."
+ },
+ "race-condition": {
+  "plain": "The program checks something, then acts on it, and an attacker changes it between the two steps.",
+  "lang": "c",
+  "bad": "if (access(path, W_OK) == 0) {\n    int fd = open(path, O_WRONLY);     /* path may have changed */",
+  "good": "/* drop privileges first, then let open() do the check itself */\nif (seteuid(getuid()) != 0) return -1;\nint fd = open(path, O_WRONLY | O_NOFOLLOW);\nif (fd < 0) return -1;",
+  "why": "The check and the use are one operation made by the kernel, with the user's own rights. There is no gap left to exploit.",
+  "verify": "Repeat the operation while another process keeps swapping the file. The protected file must never be touched."
+ },
+ "symlink": {
+  "plain": "A privileged program follows a symbolic link planted by a user, and writes to the file it points to.",
+  "lang": "c",
+  "bad": "int fd = open(\"/tmp/app.log\", O_WRONLY | O_CREAT, 0644);",
+  "good": "int dir = open(\"/var/log/app\", O_DIRECTORY | O_NOFOLLOW);\nint fd = openat(dir, \"app.log\", O_WRONLY | O_CREAT | O_NOFOLLOW, 0640);",
+  "why": "The file lives in a folder only the program can write to, and O_NOFOLLOW refuses a link in its place.",
+  "verify": "Create a link with the expected name before starting the program. It must refuse to open it."
+ },
+ "hardcoded-creds": {
+  "plain": "A password or key is written in the product itself. Everyone who has a copy has the key to all the others.",
+  "lang": "python",
+  "bad": "ADMIN_PASSWORD = \"s3rvice!\"\nif password == ADMIN_PASSWORD:\n    grant_admin()",
+  "good": "# a unique secret is generated at installation; only its hash is stored\nstored = config[\"admin_hash\"]\nif argon2.PasswordHasher().verify(stored, password):   # raises if wrong\n    grant_admin()",
+  "why": "Each installation has its own secret, and reading the code or the configuration does not reveal it.",
+  "verify": "Search the firmware or binary for the old password, and try it on the updated device. It must be refused."
+ },
+ "weak-crypto": {
+  "plain": "Data is protected with an algorithm that can now be broken, or with a sound one used incorrectly.",
+  "lang": "python",
+  "bad": "digest = hashlib.md5(password.encode()).hexdigest()",
+  "good": "from argon2 import PasswordHasher\ndigest = PasswordHasher().hash(password)   # salted and deliberately slow",
+  "why": "Argon2 adds a random salt and is slow to compute, so stolen hashes cannot be tried by the billion.",
+  "verify": "List the algorithms in use (testssl.sh for TLS, a code search for md5, sha1, DES and ECB). None may remain for security purposes."
+ },
+ "cert-validation": {
+  "plain": "The program encrypts its traffic but does not check who is at the other end, so anyone on the path can read and change it.",
+  "lang": "python",
+  "bad": "requests.get(url, verify=False)",
+  "good": "requests.get(url, timeout=10)                    # verification is on by default\n# private authority: requests.get(url, verify=\"/etc/ssl/corp-ca.pem\")",
+  "why": "The certificate chain and the host name are both verified, so an interceptor cannot present its own certificate.",
+  "verify": "Put an intercepting proxy with an untrusted certificate in between. The connection must fail."
+ },
+ "redos": {
+  "plain": "A regular expression can need an exponential number of steps on a crafted text, which freezes the program.",
+  "lang": "javascript",
+  "bad": "const ok = /^(\\w+\\s?)*$/.test(input);",
+  "good": "const ok = input.length <= 200 && /^(\\w+(\\s\\w+)*\\s?)?$/.test(input);",
+  "why": "Each character can now be matched in only one way, so there is nothing to retry. The length limit bounds the remaining cost.",
+  "verify": "Time the check on 'a' repeated 40 times followed by '!'. It must answer in milliseconds."
+ },
+ "crlf-injection": {
+  "plain": "Line breaks in user input end the current header, and what follows becomes a new header or a new response.",
+  "lang": "python",
+  "bad": "self.wfile.write(f\"Location: {target}\\r\\n\".encode())",
+  "good": "if any(c in target for c in \"\\r\\n\\0\"):\n    raise ValueError(\"invalid header value\")\nself.send_header(\"Location\", target)",
+  "why": "A value containing a line break is refused, so it cannot start another header.",
+  "verify": "Send %0d%0aX-Test:1 in the parameter. No X-Test header may appear in the response."
+ },
+ "request-smuggling": {
+  "plain": "Two servers in a row disagree on where a request ends, so the end of one request is read as the beginning of the next user's.",
+  "lang": "nginx",
+  "bad": "# front end: HTTP/1.1 with connection reuse, ambiguous requests forwarded\nproxy_http_version 1.1;\nproxy_set_header Connection \"\";",
+  "good": "# 1. update BOTH servers: current versions reject ambiguous requests\n# 2. until then, do not reuse connections to the back end\nproxy_http_version 1.1;\nproxy_set_header Connection close;",
+  "why": "With one connection per request, leftover bytes have no following request to contaminate. The lasting fix is strict parsing in both servers.",
+  "verify": "Run the smuggling probes of Burp's HTTP Request Smuggler extension against a test copy. None may desynchronise the pair."
+ },
+ "nosql-injection": {
+  "plain": "The database accepts objects as search criteria, and the application passes along an object the user supplied in place of a text.",
+  "lang": "javascript",
+  "bad": "const u = await users.findOne({ name: req.body.name, pass: req.body.pass });",
+  "good": "const { name, pass } = req.body;\nif (typeof name !== \"string\" || typeof pass !== \"string\") return res.sendStatus(400);\nconst u = await users.findOne({ name });\nif (!u || !(await bcrypt.compare(pass, u.hash))) return res.sendStatus(401);",
+  "why": "Operators such as $ne need an object. Only text is accepted, and the password is compared outside the query.",
+  "verify": "Send {\"pass\":{\"$ne\":null}} as JSON. The answer must be 400."
+ },
+ "info-disclosure": {
+  "plain": "The program gives out data it should have kept: a detailed error, a forgotten file, or leftover memory.",
+  "lang": "python",
+  "bad": "except Exception as e:\n    return {\"error\": str(e), \"trace\": traceback.format_exc()}, 500",
+  "good": "except Exception:\n    ref = uuid.uuid4().hex\n    log.exception(\"request failed ref=%s\", ref)\n    return {\"error\": \"internal error\", \"ref\": ref}, 500",
+  "why": "Details stay in the server's log. The visitor only receives a reference that support can look up.",
+  "verify": "Provoke an error and read the whole response, headers included. No path, query or version may appear."
+ },
+ "dos": {
+  "plain": "One small request makes the program consume far more memory or time than it should, until it stops serving others.",
+  "lang": "python",
+  "bad": "data = request.stream.read()\ndoc = json.loads(zlib.decompress(data))",
+  "good": "LIMIT = 5_000_000\nd = zlib.decompressobj()\nraw = d.decompress(request.stream.read(1_000_000), LIMIT)\nif d.unconsumed_tail:\n    abort(413)\ndoc = json.loads(raw)",
+  "why": "Both the received size and the expanded size are bounded, so the cost of a request has a ceiling.",
+  "verify": "Replay the triggering input on a test copy while watching memory and CPU. Both must stay flat."
+ }
+}

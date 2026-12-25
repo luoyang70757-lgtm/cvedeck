@@ -1,6 +1,7 @@
 import { html, icon, invoke, $ } from "../core.js";
 
 const SOURCES = [
+  ["Prebuilt library", "A ready copy published every day. The sources below then add what is newer"],
   ["MITRE CWE / CAPEC", "Weakness and attack-pattern catalogs — the explanations"],
   ["NVD", "Every CVE since 1999 from NIST (≈300k records)"],
   ["CISA KEV", "Vulnerabilities confirmed exploited in the wild"],
@@ -15,11 +16,11 @@ const SOURCES = [
 
 export function welcome(view) {
   view.innerHTML = String(html`<div class="welcome fade-in">
-    <div class="logo-big">${icon("lucide:shield-half")}</div>
+    <div class="logo-big">${icon("deck:mark")}</div>
     <h1 class="h-l">Building your vulnerability library</h1>
-    <p class="lead" style="margin:10px auto 0">The first sync pulls the complete public record — every CVE, every known exploit,
-      module, template and patch — into a local database, so everything after this is instant and works offline.
-      It downloads about 600 MB and takes 10–25 minutes. You can browse as soon as it finishes.</p>
+    <p class="lead" style="margin:10px auto 0">The first sync brings the complete public record to this computer: every CVE, every known exploit,
+      module, template and patch. Everything after this is instant and works offline.
+      It downloads a ready copy of about 200 MB. If that copy cannot be reached, CVEDeck reads every source itself (about 1 GB, 20–40 minutes).</p>
     <div style="margin-top:22px;display:flex;gap:10px;justify-content:center">
       <button class="btn primary" id="w-start">${icon("lucide:download")}Start the sync</button>
     </div>

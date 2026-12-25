@@ -256,6 +256,20 @@ fn import_entry(
         }
     }
 
+    // Commit links: advisories tag them FIX, or just WEB. GIT ranges name the
+    // fixing commit explicitly.
+    let mut fixes = crate::patch::from_refs(&Value::Array(refs.clone()));
+    for r in v["affected"].as_array().into_iter().flatten().flat_map(|a| a["ranges"].as_array().into_iter().flatten()) {
+        let repo = r["repo"].as_str().unwrap_or("").trim_end_matches('/').trim_end_matches(".git");
+        for h in r["events"].as_array().into_iter().flatten().filter_map(|e| e["fixed"].as_str()) {
+            if r["type"] == "GIT" {
+                if let Some(f) = crate::patch::from_url(&format!("{repo}/commit/{h}"), true) {
+                    fixes.push(f);
+                }
+            }
+        }
+    }
+
     let mut written = 0;
     for id in &canonical {
         let vin = VulnIn {
@@ -308,6 +322,9 @@ fn import_entry(
             }
         } else {
             db::upsert_vuln(ctx.conn, &vin)?;
+        }
+        for f in &fixes {
+            db::add_fix(ctx.conn, id, f)?;
         }
         for (pe, pn, intro, fixed) in &pkgs {
             let key: PkgKey = (id.clone(), pe.clone(), pn.clone(), osv_id.clone());

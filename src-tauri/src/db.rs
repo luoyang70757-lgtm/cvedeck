@@ -20,13 +20,13 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
     conn.busy_timeout(std::time::Duration::from_secs(30))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=OFF;
-         PRAGMA cache_size=-262144; PRAGMA mmap_size=268435456; PRAGMA temp_store=MEMORY;",
+         PRAGMA cache_size=-64000; PRAGMA journal_size_limit=67108864; PRAGMA temp_store=MEMORY;",
     )?;
     init(&conn)?;
     Ok(conn)
 }
 
-const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 pub fn init(conn: &Connection) -> Result<()> {
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -118,7 +118,18 @@ pub fn init(conn: &Connection) -> Result<()> {
             introduced TEXT NOT NULL DEFAULT '',
             fixed      TEXT NOT NULL DEFAULT '',
             advisory   TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY (vuln_id, ecosystem, name, advisory)
+            PRIMARY KEY (vuln_id, ecosystem, name, advisory, introduced)
+        ) WITHOUT ROWID;
+
+        CREATE TABLE IF NOT EXISTS fixes (
+            vuln_id TEXT NOT NULL,
+            raw     TEXT NOT NULL,              -- .patch / .diff URL built by patch.rs
+            url     TEXT NOT NULL,
+            repo    TEXT NOT NULL,
+            rev     TEXT NOT NULL,
+            kind    TEXT NOT NULL,              -- commit | pull
+            tagged  INTEGER NOT NULL DEFAULT 0, -- the source labels it as a patch
+            PRIMARY KEY (vuln_id, raw)
         ) WITHOUT ROWID;
 
         CREATE TABLE IF NOT EXISTS cpe_match (
@@ -249,6 +260,36 @@ pub fn init(conn: &Connection) -> Result<()> {
         );
         "#,
     )?;
+    let _ = conn.execute("ALTER TABLE vulns ADD COLUMN n_fix INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute("ALTER TABLE capec ADD COLUMN attack TEXT NOT NULL DEFAULT ''", []);
+    if v > 0 && v < 4 {
+        // v4 adds fix commits. Nothing is dropped: `finalize` derives them from the
+        // references already stored, and the OSV feeds are read once more because
+        // their commit links were not kept before. Cached cards lack `n_fix`.
+        // `packages` gets `introduced` in its key: a package fixed in several
+        // branches used to keep only the last one.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE packages RENAME TO packages_v3;
+             CREATE TABLE packages (
+                vuln_id    TEXT NOT NULL,
+                ecosystem  TEXT NOT NULL,
+                name       TEXT NOT NULL,
+                introduced TEXT NOT NULL DEFAULT '',
+                fixed      TEXT NOT NULL DEFAULT '',
+                advisory   TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (vuln_id, ecosystem, name, advisory, introduced)
+             ) WITHOUT ROWID;
+             INSERT INTO packages SELECT vuln_id, ecosystem, name, introduced, fixed, advisory FROM packages_v3;
+             DROP TABLE packages_v3;
+             INSERT OR REPLACE INTO settings (key, value) VALUES ('needs_sync', '1');
+             DELETE FROM feeds_meta WHERE url LIKE '%osv-vulnerabilities%';
+             DELETE FROM settings WHERE key LIKE 'cache:%';
+             DELETE FROM settings WHERE key = 'index:triggers_v';
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )?;
+    }
     // Tiny partial indexes for the Home shelves: each contains only the rows
     // that satisfy the predicate, so "latest PoC / Metasploit / nuclei /
     // ransomware" stops after ~24 entries instead of filtering the full
@@ -367,7 +408,6 @@ pub fn init(conn: &Connection) -> Result<()> {
         }
     }
     // v3 columns added to existing tables
-    let _ = conn.execute("ALTER TABLE capec ADD COLUMN attack TEXT NOT NULL DEFAULT ''", []);
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     Ok(())
 }
@@ -589,13 +629,14 @@ pub struct Card {
     pub n_msf: i64,
     pub n_nuclei: i64,
     pub n_poc: i64,
+    pub n_fix: i64,
     pub cats: Vec<String>,
     pub summary: String,
 }
 
 pub const CARD_COLS: &str = "v.id, v.title, v.vendor, v.product, v.published, v.cvss, v.severity,
     v.epss, v.epss_pct, v.kev, v.kev_added, v.kev_ransomware, v.n_edb, v.n_msf, v.n_nuclei,
-    v.n_poc, v.cats, substr(v.description, 1, 260)";
+    v.n_poc, v.cats, substr(v.description, 1, 260), v.n_fix";
 
 pub fn card_from(r: &rusqlite::Row) -> rusqlite::Result<Card> {
     let cats: String = r.get(16)?;
@@ -618,6 +659,7 @@ pub fn card_from(r: &rusqlite::Row) -> rusqlite::Result<Card> {
         n_poc: r.get(15)?,
         cats: cats.split_whitespace().map(str::to_string).collect(),
         summary: r.get(17)?,
+        n_fix: r.get(18)?,
     })
 }
 
@@ -639,6 +681,7 @@ pub struct Filters {
     pub nuclei: bool,
     pub poc: bool,
     pub rce: bool,
+    pub fix: bool,             // the patch's source code is available
     pub year: Option<i32>,
     pub min_epss: Option<f64>,
     pub since_days: Option<i64>, // published within the last N days
@@ -688,6 +731,9 @@ pub fn filter_sql(
     }
     if f.poc {
         w.push("v.n_poc > 0".into());
+    }
+    if f.fix {
+        w.push("v.n_fix > 0".into());
     }
     if f.rce {
         w.push("(' ' || v.cats || ' ') LIKE '% rce %'".into());
@@ -877,21 +923,21 @@ pub fn vuln_full(conn: &Connection, id: &str) -> Result<Option<VulnFull>> {
         .query_row(&sql, params![id], |r| {
             Ok(VulnFull {
                 card: card_from(r)?,
-                description: r.get(18)?,
-                modified: r.get(19)?,
-                status: r.get(20)?,
-                cvss_vector: r.get(21)?,
-                cvss_version: r.get(22)?,
-                kev_due: r.get(23)?,
-                kev_action: r.get(24)?,
-                kev_name: r.get(25)?,
-                kev_notes: r.get(26)?,
-                cwes: r.get::<_, String>(27)?.split_whitespace().map(str::to_string).collect(),
-                cpes: parse_json(r.get(28)?),
-                refs: parse_json(r.get(29)?),
-                affected: parse_json(r.get(30)?),
-                aliases: r.get::<_, String>(31)?.split_whitespace().map(str::to_string).collect(),
-                source: r.get(32)?,
+                description: r.get(19)?,
+                modified: r.get(20)?,
+                status: r.get(21)?,
+                cvss_vector: r.get(22)?,
+                cvss_version: r.get(23)?,
+                kev_due: r.get(24)?,
+                kev_action: r.get(25)?,
+                kev_name: r.get(26)?,
+                kev_notes: r.get(27)?,
+                cwes: r.get::<_, String>(28)?.split_whitespace().map(str::to_string).collect(),
+                cpes: parse_json(r.get(29)?),
+                refs: parse_json(r.get(30)?),
+                affected: parse_json(r.get(31)?),
+                aliases: r.get::<_, String>(32)?.split_whitespace().map(str::to_string).collect(),
+                source: r.get(33)?,
             })
         })
         .optional()?;
@@ -923,6 +969,26 @@ pub fn exploits_for(conn: &Connection, id: &str) -> Result<Vec<ExploitRow>> {
             detail: r.get(12)?,
             extra: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or(Value::Null),
         })
+    })?;
+    Ok(rows.filter_map(|r| r.ok()).collect())
+}
+
+/// Replace nothing, add what is new: `tagged` wins over untagged.
+pub fn add_fix(conn: &Connection, vuln_id: &str, f: &crate::patch::Fix) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO fixes (vuln_id, raw, url, repo, rev, kind, tagged) VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(vuln_id, raw) DO UPDATE SET tagged = MAX(tagged, excluded.tagged)",
+    )?
+    .execute(params![vuln_id, f.raw, f.url, f.repo, f.rev, f.kind, f.tagged as i64])?;
+    Ok(())
+}
+
+pub fn fixes_for(conn: &Connection, id: &str) -> Result<Vec<crate::patch::Fix>> {
+    let mut st = conn.prepare_cached(
+        "SELECT url, raw, repo, rev, kind, tagged FROM fixes WHERE vuln_id = ?1 ORDER BY tagged DESC, kind, raw LIMIT 60",
+    )?;
+    let rows = st.query_map(params![id], |r| {
+        Ok(crate::patch::Fix { url: r.get(0)?, raw: r.get(1)?, repo: r.get(2)?, rev: r.get(3)?, kind: r.get(4)?, tagged: r.get::<_, i64>(5)? != 0 })
     })?;
     Ok(rows.filter_map(|r| r.ok()).collect())
 }
@@ -1099,6 +1165,7 @@ pub fn enrich_put(conn: &Connection, id: &str, source: &str, body: &Value) -> Re
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Stats {
+    pub fix: i64,
     pub total: i64,
     pub kev: i64,
     pub with_exploit: i64,
@@ -1119,14 +1186,15 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
     let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0) };
     let page_count = one("PRAGMA page_count");
     let page_size = one("PRAGMA page_size");
-    // One pass over `vulns` instead of eight separate COUNT(*) scans.
-    let (total, kev, with_exploit, msf, nuclei, poc, edb, critical, newest): (i64, i64, i64, i64, i64, i64, i64, i64, String) = conn
+    // One pass over `vulns` instead of separate COUNT(*) scans.
+    let (total, kev, with_exploit, msf, nuclei, fix, poc, edb, critical, newest): (i64, i64, i64, i64, i64, i64, i64, i64, i64, String) = conn
         .query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(kev = 1), 0),
                     COALESCE(SUM(n_edb + n_msf + n_nuclei + n_poc > 0), 0),
                     COALESCE(SUM(n_msf > 0), 0),
                     COALESCE(SUM(n_nuclei > 0), 0),
+                    COALESCE(SUM(n_fix > 0), 0),
                     COALESCE(SUM(n_poc > 0), 0),
                     COALESCE(SUM(n_edb > 0), 0),
                     COALESCE(SUM(severity = 'CRITICAL'), 0),
@@ -1144,6 +1212,7 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
                     r.get(6)?,
                     r.get(7)?,
                     r.get(8)?,
+                    r.get(9)?,
                 ))
             },
         )
@@ -1154,6 +1223,7 @@ pub fn stats(conn: &Connection) -> Result<Stats> {
         with_exploit,
         msf,
         nuclei,
+        fix,
         poc,
         edb,
         critical,
@@ -1281,6 +1351,24 @@ mod tests {
             .unwrap();
         assert!(sql.contains("INSERT INTO vuln_dirty"), "trigger must target vuln_dirty");
         assert!(!sql.contains("INSERT INTO vulns_dirty"), "the old misspelled table must be gone");
+    }
+
+    #[test]
+    fn v4_migration_keeps_packages_trigger() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        // Pretend the database was written by a v3 build: rerun the v4
+        // migration path (which recreates the packages table) and make sure the
+        // incremental-indexing trigger is installed again afterwards.
+        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        conn.execute("DROP TRIGGER packages_dirty_ai", []).unwrap();
+        init(&conn).unwrap();
+        assert_eq!(get_setting(&conn, "index:triggers_v"), "5");
+        assert_eq!(get_setting(&conn, "needs_sync"), "1");
+        let sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE name = 'packages_dirty_ai'", [], |r| r.get(0))
+            .unwrap();
+        assert!(sql.contains("INTO vuln_dirty"), "packages trigger must be recreated after the v4 table swap");
     }
 
     #[test]

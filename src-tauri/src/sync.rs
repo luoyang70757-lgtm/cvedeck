@@ -6,7 +6,7 @@
 
 use crate::db;
 use crate::feeds::{self, Ctx};
-use crate::taxonomy;
+use crate::{snapshot, taxonomy};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -35,6 +35,8 @@ pub struct Options {
     pub full: bool,           // download the whole NVD history
     pub force: bool,          // ignore HTTP caches
     pub osv: Vec<String>,     // OSV ecosystems to import
+    pub prebuilt: bool,       // start from the published library (nothing here yet)
+    pub headless: bool,       // always read the feeds, even after a recent copy
 }
 
 pub fn options_from_settings(conn: &Connection, force_full: bool) -> Options {
@@ -54,6 +56,8 @@ pub fn options_from_settings(conn: &Connection, force_full: bool) -> Options {
         full: force_full || empty < 1000 || !full_done,
         force: force_full,
         osv,
+        prebuilt: !force_full && empty < 1000,
+        headless: false,
     }
 }
 
@@ -131,14 +135,15 @@ pub fn auto_sync_due(conn: &Connection, hours: i64, now: chrono::DateTime<chrono
 pub fn run(
     db_path: &std::path::Path,
     cache: &std::path::Path,
-    opts: Options,
+    mut opts: Options,
     status: &Shared,
     cancel: &AtomicBool,
     emit: &(dyn Fn(&Status) + Send + Sync),
+    swap: &dyn Fn(&std::path::Path) -> Result<()>,
 ) -> Result<()> {
     std::fs::create_dir_all(cache)?;
     clean_cache(cache);
-    let conn = db::open(db_path)?;
+    let mut conn = db::open(db_path)?;
     if opts.force {
         db::clear_feed_meta(&conn)?;
     }
@@ -146,7 +151,7 @@ pub fn run(
     // attempt, so the app does not restart a 30-minute reindex at every launch.
     let _ = db::set_setting(&conn, "last_sync_start", &db::now());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let steps = 13;
+    let steps = if opts.prebuilt { 14 } else { 13 };
     {
         let mut s = status.lock().unwrap();
         *s = Status {
@@ -172,9 +177,51 @@ pub fn run(
         };
         emit(&snap);
     };
+    let http = feeds::http_client()?;
+    let mut first_log = None;
+    if opts.prebuilt {
+        let fetched = snapshot::fetch(
+            &Ctx { rt: &rt, http: http.clone(), conn: &conn, cache: cache.to_path_buf(), force: false, progress: &progress, cancel },
+            db_path,
+        );
+        let installed = fetched.and_then(|f| {
+            let Some((staged, m)) = f else { return Ok(None) };
+            progress(snapshot::STAGE, "installing", -1.0);
+            // The swap needs every connection closed, ours included.
+            conn = Connection::open_in_memory()?;
+            let r = swap(&staged);
+            conn = db::open(db_path)?;
+            r.map(|_| Some(m))
+        });
+        match installed {
+            Ok(Some(m)) => {
+                opts.full = false;
+                first_log = Some(format!("Prebuilt library: {} vulnerabilities, synced {}", m.vulns, m.synced));
+                let recent = chrono::DateTime::parse_from_rfc3339(&m.synced)
+                    .is_ok_and(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_hours() < 24);
+                if recent && !opts.headless {
+                    // Good enough to start with: the next automatic sync adds the rest.
+                    let mut s = status.lock().unwrap();
+                    s.running = false;
+                    s.finished = db::now();
+                    s.frac = 1.0;
+                    s.stage = "Done".into();
+                    s.detail = String::new();
+                    s.log.extend(first_log);
+                    let snap = s.clone();
+                    drop(s);
+                    emit(&snap);
+                    return Ok(());
+                }
+            }
+            Ok(None) => {}
+            // Not an error for the user: the feeds give the same result, slower.
+            Err(e) => first_log = Some(format!("Prebuilt library not used ({e}): reading every feed")),
+        }
+    }
     let ctx = Ctx {
         rt: &rt,
-        http: feeds::http_client()?,
+        http,
         conn: &conn,
         cache: cache.to_path_buf(),
         force: opts.force,
@@ -201,6 +248,10 @@ pub fn run(
         };
         emit(&snap);
     };
+
+    if let Some(l) = first_log {
+        log(l);
+    }
 
     // 1. Explanation catalogs first: titles and categories use them.
     match feeds::mitre::sync(&ctx) {
@@ -272,6 +323,7 @@ pub fn run(
     if clean {
         let _ = db::set_setting(&conn, "last_sync", &db::now());
         let _ = conn.execute("DELETE FROM settings WHERE key = 'last_sync_failed'", []);
+        let _ = conn.execute("DELETE FROM settings WHERE key = 'needs_sync'", []);
     } else {
         let _ = db::set_setting(&conn, "last_sync_failed", &db::now());
     }
@@ -295,6 +347,9 @@ pub fn run(
             Err(e) => fail("AI write-ups", e),
         }
     }
+    // A sync rewrites most of the database: fold the journal back, or it stays
+    // on disk at its peak size (about 1 GB).
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     let snap = {
         let mut s = status.lock().unwrap();
         s.running = false;
@@ -473,6 +528,38 @@ fn finalize_impl(
         ))?;
     }
 
+    // Link the fix commits referenced by NVD/OSV to each vulnerability. Only
+    // needed when rows changed (or once on the first run after the upgrade).
+    if force || dirty > 0 || counts > 0 || db::get_setting(conn, "index:fix_links") != "1" {
+        progress(stage, "linking fix commits", 0.14);
+        let mut found: Vec<(String, crate::patch::Fix)> = Vec::new();
+        {
+            // Read first, then write — never write while a SELECT is open.
+            let mut st = conn.prepare(
+                "SELECT id, refs FROM vulns WHERE refs LIKE '%/commit%' OR refs LIKE '%/pull/%' OR refs LIKE '%git.kernel.org%'",
+            )?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let refs: serde_json::Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
+                let fixes = crate::patch::from_refs(&refs);
+                if !fixes.is_empty() {
+                    let id: String = r.get(0)?;
+                    found.extend(fixes.into_iter().map(|f| (id.clone(), f)));
+                }
+            }
+        }
+        conn.execute_batch("BEGIN;")?;
+        for (id, f) in &found {
+            db::add_fix(conn, id, f)?;
+        }
+        conn.execute_batch(
+            "UPDATE vulns SET n_fix = 0 WHERE n_fix <> 0;
+             UPDATE vulns SET n_fix = x.c FROM (SELECT vuln_id, COUNT(*) c FROM fixes GROUP BY vuln_id) x WHERE x.vuln_id = vulns.id;
+             COMMIT;",
+        )?;
+        let _ = db::set_setting(conn, "index:fix_links", "1");
+    }
+
     if force || dirty > 0 {
         // CWE names for titles.
         let cwe_names: HashMap<i64, String> = {
@@ -544,6 +631,7 @@ fn finalize_impl(
              FROM vulns WHERE rowid > ?1 AND id IN (SELECT id FROM vuln_dirty) ORDER BY rowid LIMIT 4000"
         };
         let total = if force { table_count(conn, "vulns") } else { dirty };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let mut last_rowid: i64 = 0;
         let mut done: i64 = 0;
         loop {
@@ -584,7 +672,9 @@ fn finalize_impl(
             }
             last_rowid = chunk.last().map(|c| c.0).unwrap_or(last_rowid);
             let empty: Vec<String> = Vec::new();
-            for (_, v) in &chunk {
+            // Classification is pure CPU work: spread the chunk over the cores,
+            // then write the results from this thread only.
+            let derive = |v: &Row| {
                 let cpes = primary_cpes(&v.cpes);
                 let ecos: &Vec<String> = match ecosystems.get(&v.id) {
                     // A C library with bindings in 6 ecosystems is not a Rust/Go/... bug.
@@ -606,11 +696,31 @@ fn finalize_impl(
                     kev: v.kev,
                 };
                 let cats = taxonomy::classify(&input);
+                let title = make_title(
+                    v.kev_name.as_str(),
+                    best_title.get(&v.id).map(|t| t.1.as_str()),
+                    &v.alt_title,
+                    &v.vendor,
+                    &v.product,
+                    &v.cwes,
+                    &cwe_names,
+                    &v.description,
+                );
+                (cats, title)
+            };
+            let part = chunk.len().div_ceil(workers);
+            let derived: Vec<_> = std::thread::scope(|s| {
+                let jobs: Vec<_> = chunk
+                    .chunks(part)
+                    .map(|c| s.spawn(|| c.iter().map(|(_, v)| derive(v)).collect::<Vec<_>>()))
+                    .collect();
+                jobs.into_iter().flat_map(|j| j.join().expect("classifier thread")).collect()
+            });
+            for ((_, v), (cats, title)) in chunk.iter().zip(&derived) {
                 for (rank, slug) in cats.iter().enumerate() {
                     conn.prepare_cached("INSERT OR IGNORE INTO vuln_cats (slug, vuln_id, rank) VALUES (?1, ?2, ?3)")?
                         .execute(params![slug, v.id, rank as i64])?;
                 }
-                let title = make_title(v.kev_name.as_str(), best_title.get(&v.id).map(|t| t.1.as_str()), &v.alt_title, &v.vendor, &v.product, &v.cwes, &cwe_names, &v.description);
                 conn.prepare_cached("UPDATE vulns SET cats = ?2, title = ?3 WHERE id = ?1")?
                     .execute(params![v.id, cats.join(" "), title])?;
                 conn.prepare_cached("INSERT OR IGNORE INTO _proc(id) VALUES (?1)")?
@@ -743,8 +853,15 @@ fn short_cwe(name: &str) -> String {
 }
 
 fn first_sentence(s: &str, max: usize) -> String {
-    let s = s.trim();
-    let end = s.find(". ").map(|i| i + 1).unwrap_or(s.len());
+    // Boilerplate that opens every Linux kernel CVE: the subject comes after it.
+    const KERNEL: &str = "In the Linux kernel, the following vulnerability has been resolved:";
+    let t = s.trim();
+    let s = match t.strip_prefix(KERNEL) {
+        Some(rest) => rest.trim_start().split("\n\n").next().unwrap_or(rest).trim(),
+        None => t,
+    };
+    // A kernel subject is one line, full stops included ("e.g.").
+    let end = if s.len() < t.len() { s.len() } else { s.find(". ").map_or(s.len(), |i| i + 1) };
     let mut t: String = s[..end].chars().take(max).collect();
     if s[..end].chars().count() > max {
         t.push('…');
@@ -755,6 +872,12 @@ fn first_sentence(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kernel_titles_skip_the_boilerplate() {
+        let d = "In the Linux kernel, the following vulnerability has been resolved:\n\nnet: fix leak in foo()\n\nThe foo path leaks. More.";
+        assert_eq!(first_sentence(d, 90), "net: fix leak in foo()");
+        assert_eq!(first_sentence("A flaw. Second.", 90), "A flaw.");
+    }
     #[test]
     fn cwe_short() {
         assert_eq!(short_cwe("Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"), "SQL Injection");

@@ -631,29 +631,26 @@ fn infer_domain(ranked: &[&'static str]) -> &'static str {
 /// phrases containing a space or hyphen. `needle` must already be lowercase;
 /// `hay` must already be lowercase.
 fn word_contains(hay: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let multi = needle.contains(' ');
     let nb = needle.as_bytes();
     let hb = hay.as_bytes();
+    let Some(&first) = nb.first() else { return false };
     if nb.len() > hb.len() {
         return false;
     }
-    let mut i = 0usize;
-    while i + nb.len() <= hb.len() {
-        if &hb[i..i + nb.len()] == nb {
-            if multi {
-                return true;
-            }
-            let before_ok = i == 0 || !is_word_byte(hb[i - 1]);
-            let after_idx = i + nb.len();
-            let after_ok = after_idx >= hb.len() || !is_word_byte(hb[after_idx]);
-            if before_ok && after_ok {
-                return true;
-            }
+    let multi = nb.contains(&b' ');
+    // Called hundreds of times per vulnerability: skip on the first byte, and
+    // only then compare the rest.
+    for (i, &c) in hb[..=hb.len() - nb.len()].iter().enumerate() {
+        if c != first || &hb[i..i + nb.len()] != nb {
+            continue;
         }
-        i += 1;
+        if multi {
+            return true;
+        }
+        let end = i + nb.len();
+        if (i == 0 || !is_word_byte(hb[i - 1])) && (end >= hb.len() || !is_word_byte(hb[end])) {
+            return true;
+        }
     }
     false
 }
